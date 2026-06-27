@@ -74,13 +74,29 @@ plain 插件已实现（对齐 `export-node-bytes.ts` / `trackman.ts`）：
 
 插件窗口关闭会断开两条连接；Unity 导出期间保持窗口打开。
 
-## 已移植 MCP 能力（摘要）
+## MCP 路由
 
-- 元数据：`get_metadata`, `get_pages`, `get_selection`, `get_node`, ...
-- 搜索：`search_nodes`, `scan_text_nodes`, ...
-- 样式/变量读写
-- 创建与编辑节点
-- 导出：`get_screenshot`, `export_frames_to_pdf`
-- TrackMan：`trackman_get_file`, `trackman_export_nodes`, `trackman_get_nodes`, ...
+`handleRequest` 按请求类型分流：
 
-完整列表见仓库根目录历史 plan 或 `internal/tools*.go` 注册表。
+- `trackman_*` → Unity TrackMan 导出（`handleTrackManRequest`）
+- 其余 → Codex/Cursor MCP（`handleMcpRequest` → read / style / export / write）
+
+**不要**再把 MCP 请求只交给 TrackMan 分支，否则 Codex/Cursor 会报 `Unknown request type`。
+
+## plain 插件已实现的 MCP 命令（约 48 个）
+
+### 读 / 扫描
+
+`get_metadata`, `get_document`, `get_pages`, `get_selection`, `get_node`, `get_nodes_info`, `get_design_context`, `get_viewport`, `get_fonts`, `search_nodes`, `scan_text_nodes`, `scan_nodes_by_types`, `get_reactions`, `get_styles`, `get_variable_defs`, `get_local_components`
+
+### 导出
+
+`get_screenshot`, `export_frames_to_pdf`
+
+### 写 / 编辑
+
+`clone_node`, `rename_node`, `set_text`, `delete_nodes`, `set_visible`, `create_frame`, `create_rectangle`, `create_ellipse`, `create_text`, `import_image`, `create_section`, `set_fills`, `set_strokes`, `set_corner_radius`, `set_auto_layout`, `resize_nodes`, `reparent_nodes`, `move_nodes`, `set_opacity`, `lock_nodes`, `unlock_nodes`, `rotate_nodes`, `navigate_to_page`, `group_nodes`, `ungroup_nodes`, `swap_component`, `detach_instance`, `find_replace_text`, `add_page`, `delete_page`, `rename_page`, `reorder_nodes`
+
+### 尚未移植（Go 仍注册、调用会失败）
+
+样式/变量写入、`create_component`、原型 `set_reactions`、`rasterize_nodes`、`batch_rename_nodes`、`get_annotations`、`export_tokens` 等。需要时从 `plugin/src/*.ts` 继续抄入 `code.trackman.plain.js`。
