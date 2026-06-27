@@ -83,20 +83,24 @@ plain 插件已实现（对齐 `export-node-bytes.ts` / `trackman.ts`）：
 
 **不要**再把 MCP 请求只交给 TrackMan 分支，否则 Codex/Cursor 会报 `Unknown request type`。
 
-## plain 插件已实现的 MCP 命令（约 48 个）
+## plain 插件已实现的 MCP 命令（约 68 个，对齐 Go 注册表）
 
-### 读 / 扫描
+### 读 / 扫描 / Token
 
-`get_metadata`, `get_document`, `get_pages`, `get_selection`, `get_node`, `get_nodes_info`, `get_design_context`, `get_viewport`, `get_fonts`, `search_nodes`, `scan_text_nodes`, `scan_nodes_by_types`, `get_reactions`, `get_styles`, `get_variable_defs`, `get_local_components`
+`get_metadata`, `get_document`, `get_pages`, `get_selection`, `get_node`, `get_nodes_info`, `get_design_context`, `get_viewport`, `get_fonts`, `search_nodes`, `scan_text_nodes`, `scan_nodes_by_types`, `get_reactions`, `get_styles`, `get_variable_defs`, `get_local_components`, `get_annotations`, `export_tokens`
 
 ### 导出
 
-`get_screenshot`, `export_frames_to_pdf`
+`get_screenshot`, `export_frames_to_pdf`（`save_screenshots` 在 Go daemon 侧写文件，不经插件）
 
-### 写 / 编辑
+### 写 / 编辑 / 页面 / 组件
 
-`clone_node`, `rename_node`, `set_text`, `delete_nodes`, `set_visible`, `create_frame`, `create_rectangle`, `create_ellipse`, `create_text`, `import_image`, `create_section`, `set_fills`, `set_strokes`, `set_corner_radius`, `set_auto_layout`, `resize_nodes`, `reparent_nodes`, `move_nodes`, `set_opacity`, `lock_nodes`, `unlock_nodes`, `rotate_nodes`, `navigate_to_page`, `group_nodes`, `ungroup_nodes`, `swap_component`, `detach_instance`, `find_replace_text`, `add_page`, `delete_page`, `rename_page`, `reorder_nodes`
+`clone_node`, `rename_node`, `batch_rename_nodes`, `set_text`, `find_replace_text`, `delete_nodes`, `set_visible`, `lock_nodes`, `unlock_nodes`, `create_frame`, `create_rectangle`, `create_ellipse`, `create_text`, `import_image`, `create_section`, `create_component`, `set_fills`, `set_strokes`, `set_corner_radius`, `set_auto_layout`, `resize_nodes`, `reparent_nodes`, `move_nodes`, `set_opacity`, `rotate_nodes`, `set_blend_mode`, `set_constraints`, `rasterize_nodes`, `navigate_to_page`, `group_nodes`, `ungroup_nodes`, `swap_component`, `detach_instance`, `add_page`, `delete_page`, `rename_page`, `reorder_nodes`
 
-### 尚未移植（Go 仍注册、调用会失败）
+### 样式 / 变量 / 原型
 
-样式/变量写入、`create_component`、原型 `set_reactions`、`rasterize_nodes`、`batch_rename_nodes`、`get_annotations`、`export_tokens` 等。需要时从 `plugin/src/*.ts` 继续抄入 `code.trackman.plain.js`。
+`create_paint_style`, `create_text_style`, `create_effect_style`, `update_paint_style`, `delete_style`, `apply_style_to_node`, `set_effects`, `bind_variable_to_node`, `create_variable_collection`, `add_variable_mode`, `create_variable`, `set_variable_value`, `delete_variable`, `set_reactions`, `remove_reactions`
+
+### 尚未移植
+
+`create_grid_style`（较少用）。新增 handler 仍只写入 `code.trackman.plain.js`，勿用 `build:full`。

@@ -731,6 +731,60 @@ function collectTextNodes(root, out) {
   });
 }
 
+function parseJsonArray(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string") {
+    try { return JSON.parse(value); } catch (e) { return []; }
+  }
+  return [];
+}
+
+function parseVariableValue(type, value) {
+  if (type === "COLOR") {
+    if (typeof value === "string") return hexToRgb(value);
+    return value;
+  }
+  if (type === "FLOAT") return typeof value === "number" ? value : parseFloat(String(value));
+  if (type === "BOOLEAN") return value === true || value === "true";
+  return String(value);
+}
+
+function setNodeReactions(node, reactions) {
+  if (typeof node.setReactionsAsync === "function") return node.setReactionsAsync(reactions);
+  node.reactions = reactions;
+  return Promise.resolve();
+}
+
+function buildReactionPayload(r) {
+  var actions = r.actions ? r.actions : (r.action != null ? [r.action] : []);
+  return { trigger: r.trigger != null ? r.trigger : null, actions: actions };
+}
+
+function nestTokenPath(root, parts, leaf) {
+  var obj = root;
+  for (var i = 0; i < parts.length - 1; i++) {
+    if (!obj[parts[i]]) obj[parts[i]] = {};
+    obj = obj[parts[i]];
+  }
+  obj[parts[parts.length - 1]] = leaf;
+}
+
+function mapEffectInput(e) {
+  if (e.type === "LAYER_BLUR" || e.type === "BACKGROUND_BLUR") {
+    return { type: e.type, radius: Number(e.radius != null ? e.radius : 4), visible: e.visible !== false };
+  }
+  var rgb = hexToRgb(e.color || "#000000");
+  return {
+    type: e.type,
+    color: { r: rgb.r, g: rgb.g, b: rgb.b, a: e.opacity != null ? Number(e.opacity) : 0.25 },
+    offset: { x: Number(e.offsetX != null ? e.offsetX : 0), y: Number(e.offsetY != null ? e.offsetY : 4) },
+    radius: Number(e.radius != null ? e.radius : 4),
+    spread: Number(e.spread != null ? e.spread : 0),
+    visible: e.visible !== false,
+    blendMode: e.blendMode || "NORMAL",
+  };
+}
+
 function findDescendantByNameFrom(root, name) {
   if (!root || !("children" in root)) return null;
   var stack = root.children.slice();
@@ -1050,6 +1104,132 @@ function handleMcpStyleReadRequest(request) {
           requestId: request.requestId,
           data: { count: components.length, components: components },
         };
+      });
+    }
+
+    case "get_annotations": {
+      var annNodeId = request.params && request.params.nodeId;
+      function nodeAnnotations(n) {
+        return Array.isArray(n.annotations) ? n.annotations : null;
+      }
+      if (annNodeId) {
+        return figma.getNodeByIdAsync(annNodeId).then(function(node) {
+          if (!node) throw new Error("Node not found: " + annNodeId);
+          var merged = [];
+          walkSceneTree(node, function(n) {
+            var anns = nodeAnnotations(n);
+            if (anns) {
+              for (var ai = 0; ai < anns.length; ai++) merged.push({ nodeId: n.id, annotation: anns[ai] });
+            }
+          });
+          return {
+            type: request.type,
+            requestId: request.requestId,
+            data: { nodeId: node.id, name: node.name, annotations: merged },
+          };
+        });
+      }
+      var annotated = [];
+      walkSceneTree(figma.currentPage, function(n) {
+        var anns = nodeAnnotations(n);
+        if (anns && anns.length > 0) annotated.push({ nodeId: n.id, name: n.name, annotations: anns });
+      });
+      return Promise.resolve({
+        type: request.type,
+        requestId: request.requestId,
+        data: { annotatedNodes: annotated },
+      });
+    }
+
+    case "export_tokens": {
+      var tokenFormat = request.params && request.params.format ? request.params.format : "json";
+      return Promise.all([
+        figma.variables.getLocalVariableCollectionsAsync(),
+        figma.getLocalPaintStylesAsync(),
+      ]).then(function(all) {
+        var collections = all[0];
+        var paintStyles = all[1];
+        if (tokenFormat === "css") {
+          var lines = [":root {"];
+          var cssChain = Promise.resolve();
+          collections.forEach(function(coll) {
+            cssChain = cssChain.then(function() {
+              var firstMode = coll.modes[0];
+              if (!firstMode) return;
+              return Promise.all(coll.variableIds.map(function(varId) {
+                return figma.variables.getVariableByIdAsync(varId);
+              })).then(function(variables) {
+                variables.forEach(function(variable) {
+                  if (!variable) return;
+                  var val = variable.valuesByMode[firstMode.modeId];
+                  var cssName = "--" + variable.name.toLowerCase().replace(/[\/\s]+/g, "-").replace(/[^a-z0-9-]/g, "");
+                  if (variable.resolvedType === "COLOR" && val && typeof val === "object" && "r" in val) {
+                    var r = Math.round(val.r * 255);
+                    var g = Math.round(val.g * 255);
+                    var b = Math.round(val.b * 255);
+                    lines.push(val.a < 1
+                      ? "  " + cssName + ": rgba(" + r + ", " + g + ", " + b + ", " + val.a.toFixed(2) + ");"
+                      : "  " + cssName + ": rgb(" + r + ", " + g + ", " + b + ");");
+                  } else if (variable.resolvedType === "FLOAT" || variable.resolvedType === "STRING" || variable.resolvedType === "BOOLEAN") {
+                    lines.push("  " + cssName + ": " + String(val) + ";");
+                  }
+                });
+              });
+            });
+          });
+          return cssChain.then(function() {
+            paintStyles.forEach(function(style) {
+              if (style.paints.length === 1 && style.paints[0].type === "SOLID") {
+                var paint = style.paints[0];
+                var cssName = "--" + style.name.toLowerCase().replace(/[\/\s]+/g, "-").replace(/[^a-z0-9-]/g, "");
+                var pr = Math.round(paint.color.r * 255);
+                var pg = Math.round(paint.color.g * 255);
+                var pb = Math.round(paint.color.b * 255);
+                var pa = paint.opacity != null ? paint.opacity : 1;
+                lines.push(pa < 1
+                  ? "  " + cssName + ": rgba(" + pr + ", " + pg + ", " + pb + ", " + pa.toFixed(2) + ");"
+                  : "  " + cssName + ": rgb(" + pr + ", " + pg + ", " + pb + ");");
+              }
+            });
+            lines.push("}");
+            return { type: request.type, requestId: request.requestId, data: { css: lines.join("\n") } };
+          });
+        }
+        var tokens = {};
+        var jsonChain = Promise.resolve();
+        collections.forEach(function(coll) {
+          jsonChain = jsonChain.then(function() {
+            var collTokens = {};
+            return Promise.all(coll.variableIds.map(function(varId) {
+              return figma.variables.getVariableByIdAsync(varId);
+            })).then(function(variables) {
+              variables.forEach(function(variable) {
+                if (!variable) return;
+                var modeValues = {};
+                for (var mi = 0; mi < coll.modes.length; mi++) {
+                  var mode = coll.modes[mi];
+                  modeValues[mode.name] = variable.valuesByMode[mode.modeId];
+                }
+                nestTokenPath(collTokens, variable.name.split("/"), { type: variable.resolvedType, value: modeValues });
+              });
+              tokens[coll.name] = collTokens;
+            });
+          });
+        });
+        return jsonChain.then(function() {
+          var styleTokens = {};
+          paintStyles.forEach(function(style) {
+            if (style.paints.length === 1 && style.paints[0].type === "SOLID") {
+              var sp = style.paints[0];
+              var hex = "#" + Math.round(sp.color.r * 255).toString(16).padStart(2, "0")
+                + Math.round(sp.color.g * 255).toString(16).padStart(2, "0")
+                + Math.round(sp.color.b * 255).toString(16).padStart(2, "0");
+              nestTokenPath(styleTokens, style.name.split("/"), { type: "COLOR", value: hex });
+            }
+          });
+          if (Object.keys(styleTokens).length > 0) tokens._styles = { paint: styleTokens };
+          return { type: request.type, requestId: request.requestId, data: { tokens: tokens } };
+        });
       });
     }
 
@@ -1649,6 +1829,461 @@ function handleMcpWriteRequest(request) {
         return { type: request.type, requestId: request.requestId, data: { id: node.id, index: p.index } };
       });
 
+    case "rasterize_nodes": {
+      var scale = Number(p.scale || 2);
+      var replaceMode = p.replaceMode || "hide";
+      var backupSuffix = p.backupSuffix || "__source";
+      var rasterSuffix = p.rasterSuffix || "__raster";
+      if (["hide", "delete", "keep"].indexOf(replaceMode) < 0) {
+        return Promise.reject(new Error("replaceMode must be hide, delete, or keep"));
+      }
+      var rasterResults = [];
+      var rasterChain = Promise.resolve();
+      nodeIds.forEach(function(nid) {
+        rasterChain = rasterChain.then(function() {
+          return figma.getNodeByIdAsync(nid).then(function(node) {
+            if (!node || node.type === "DOCUMENT" || node.type === "PAGE") {
+              rasterResults.push({ nodeId: nid, error: "not rasterizable" });
+              return;
+            }
+            var parent = node.parent;
+            if (!parent || !("insertChild" in parent)) {
+              rasterResults.push({ nodeId: nid, error: "invalid parent" });
+              return;
+            }
+            var renderBounds = node.absoluteRenderBounds || node.absoluteBoundingBox;
+            if (!renderBounds || renderBounds.width <= 0 || renderBounds.height <= 0) {
+              rasterResults.push({ nodeId: nid, error: "no render bounds" });
+              return;
+            }
+            return exportTrackmanNodeAsset(node, "PNG", scale > 0 ? scale : 2).then(function(result) {
+              var image = figma.createImage(result.bytes);
+              var rect = figma.createRectangle();
+              var parentBounds = parent.type === "PAGE" ? { x: 0, y: 0 } : (parent.absoluteBoundingBox || { x: 0, y: 0 });
+              var originalName = node.name;
+              rect.name = p.name || (replaceMode === "keep" ? originalName + rasterSuffix : originalName);
+              rect.resize(Math.max(1, renderBounds.width), Math.max(1, renderBounds.height));
+              rect.x = renderBounds.x - parentBounds.x;
+              rect.y = renderBounds.y - parentBounds.y;
+              rect.fills = [{ type: "IMAGE", imageHash: image.hash, scaleMode: "FILL" }];
+              rect.strokes = [];
+              var index = parent.children.indexOf(node);
+              parent.insertChild(index >= 0 ? index + 1 : parent.children.length, rect);
+              if (replaceMode === "hide") {
+                node.name = originalName + backupSuffix;
+                node.visible = false;
+              } else if (replaceMode === "delete") {
+                node.remove();
+              }
+              rasterResults.push({
+                nodeId: nid,
+                originalName: originalName,
+                rasterNodeId: rect.id,
+                rasterName: rect.name,
+                replaceMode: replaceMode,
+                bounds: getBounds(rect),
+                bytes: result.bytes.length,
+              });
+            });
+          });
+        });
+      });
+      return rasterChain.then(function() {
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { results: rasterResults } };
+      });
+    }
+
+    case "set_blend_mode":
+      return forEachNodeId(nodeIds, function(n, nid, results) {
+        if (!n || !("blendMode" in n)) { results.push({ nodeId: nid, error: "unsupported" }); return; }
+        n.blendMode = p.blendMode;
+        results.push({ nodeId: nid, blendMode: n.blendMode });
+      }).then(function(results) {
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { results: results } };
+      });
+
+    case "set_constraints":
+      return forEachNodeId(nodeIds, function(n, nid, results) {
+        if (!n || !("constraints" in n)) { results.push({ nodeId: nid, error: "unsupported" }); return; }
+        var updated = { horizontal: n.constraints.horizontal, vertical: n.constraints.vertical };
+        if (p.horizontal) updated.horizontal = p.horizontal;
+        if (p.vertical) updated.vertical = p.vertical;
+        n.constraints = updated;
+        results.push({ nodeId: nid, constraints: n.constraints });
+      }).then(function(results) {
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { results: results } };
+      });
+
+    case "batch_rename_nodes":
+      return forEachNodeId(nodeIds, function(n, nid, results) {
+        if (!n) { results.push({ nodeId: nid, error: "not found" }); return; }
+        var oldName = n.name;
+        var newName = oldName;
+        if (p.find !== undefined && p.replace !== undefined) {
+          newName = p.useRegex
+            ? oldName.replace(new RegExp(p.find, p.regexFlags || "g"), p.replace)
+            : oldName.split(p.find).join(p.replace);
+        }
+        if (p.prefix) newName = p.prefix + newName;
+        if (p.suffix) newName = newName + p.suffix;
+        n.name = newName;
+        results.push({ nodeId: nid, oldName: oldName, name: newName });
+      }).then(function(results) {
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { results: results } };
+      });
+
+    case "create_component":
+      if (!nodeId) return Promise.reject(new Error("nodeId is required"));
+      return figma.getNodeByIdAsync(nodeId).then(function(node) {
+        if (!node) throw new Error("Node not found: " + nodeId);
+        if (node.type !== "FRAME") throw new Error("Node " + nodeId + " is not a FRAME");
+        var parent = node.parent;
+        var index = parent.children.indexOf(node);
+        var component = figma.createComponent();
+        component.name = p.name || node.name;
+        component.resize(node.width, node.height);
+        component.x = node.x;
+        component.y = node.y;
+        if ("fills" in node) component.fills = node.fills;
+        if ("strokes" in node) component.strokes = node.strokes;
+        if (node.layoutMode && node.layoutMode !== "NONE") {
+          component.layoutMode = node.layoutMode;
+          component.paddingTop = node.paddingTop;
+          component.paddingRight = node.paddingRight;
+          component.paddingBottom = node.paddingBottom;
+          component.paddingLeft = node.paddingLeft;
+          component.itemSpacing = node.itemSpacing;
+        }
+        var children = node.children.slice();
+        for (var ci = 0; ci < children.length; ci++) component.appendChild(children[ci]);
+        parent.insertChild(index, component);
+        node.remove();
+        figma.commitUndo();
+        return {
+          type: request.type,
+          requestId: request.requestId,
+          data: { id: component.id, name: component.name, type: component.type, bounds: getBounds(component) },
+        };
+      });
+
+    default:
+      return Promise.resolve(null);
+  }
+}
+
+function handleMcpWriteStyleRequest(request) {
+  var p = request.params || {};
+  var nodeId = request.nodeIds && request.nodeIds[0];
+
+  switch (request.type) {
+    case "create_paint_style":
+      if (!p.name) return Promise.reject(new Error("name is required"));
+      if (!p.color) return Promise.reject(new Error("color is required"));
+      return figma.getLocalPaintStylesAsync().then(function(styles) {
+        for (var i = 0; i < styles.length; i++) {
+          if (styles[i].name === p.name) {
+            return { type: request.type, requestId: request.requestId, data: { id: styles[i].id, name: styles[i].name } };
+          }
+        }
+        var style = figma.createPaintStyle();
+        style.name = p.name;
+        style.paints = [makeSolidPaint(p.color)];
+        if (p.description) style.description = p.description;
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { id: style.id, name: style.name } };
+      });
+
+    case "create_text_style": {
+      if (!p.name) return Promise.reject(new Error("name is required"));
+      var family = p.fontFamily || "Inter";
+      var fontStyle = p.fontStyle || "Regular";
+      return figma.getLocalTextStylesAsync().then(function(styles) {
+        for (var ti = 0; ti < styles.length; ti++) {
+          if (styles[ti].name === p.name) {
+            return { type: request.type, requestId: request.requestId, data: { id: styles[ti].id, name: styles[ti].name } };
+          }
+        }
+        return figma.loadFontAsync({ family: family, style: fontStyle }).then(function() {
+          var textStyle = figma.createTextStyle();
+          textStyle.name = p.name;
+          textStyle.fontName = { family: family, style: fontStyle };
+          if (p.fontSize != null) textStyle.fontSize = Number(p.fontSize);
+          if (p.description) textStyle.description = p.description;
+          figma.commitUndo();
+          return { type: request.type, requestId: request.requestId, data: { id: textStyle.id, name: textStyle.name } };
+        });
+      });
+    }
+
+    case "create_effect_style": {
+      if (!p.name) return Promise.reject(new Error("name is required"));
+      var effectType = p.type || "DROP_SHADOW";
+      var effect;
+      if (effectType === "LAYER_BLUR" || effectType === "BACKGROUND_BLUR") {
+        effect = { type: effectType, radius: Number(p.radius != null ? p.radius : 4), visible: true };
+      } else {
+        var shadowRgb = hexToRgb(p.color || "#000000");
+        effect = {
+          type: effectType,
+          color: { r: shadowRgb.r, g: shadowRgb.g, b: shadowRgb.b, a: p.opacity != null ? Number(p.opacity) : 0.25 },
+          offset: { x: Number(p.offsetX != null ? p.offsetX : 0), y: Number(p.offsetY != null ? p.offsetY : 4) },
+          radius: Number(p.radius != null ? p.radius : 8),
+          spread: Number(p.spread != null ? p.spread : 0),
+          visible: true,
+          blendMode: "NORMAL",
+        };
+      }
+      return figma.getLocalEffectStylesAsync().then(function(styles) {
+        for (var ei = 0; ei < styles.length; ei++) {
+          if (styles[ei].name === p.name) {
+            return { type: request.type, requestId: request.requestId, data: { id: styles[ei].id, name: styles[ei].name } };
+          }
+        }
+        var effectStyle = figma.createEffectStyle();
+        effectStyle.name = p.name;
+        effectStyle.effects = [effect];
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { id: effectStyle.id, name: effectStyle.name } };
+      });
+    }
+
+    case "update_paint_style":
+      if (!p.styleId) return Promise.reject(new Error("styleId is required"));
+      return figma.getStyleByIdAsync(p.styleId).then(function(style) {
+        if (!style) throw new Error("Style not found: " + p.styleId);
+        if (style.type !== "PAINT") throw new Error("Style is not a paint style");
+        if (p.name) style.name = p.name;
+        if (p.color) style.paints = [makeSolidPaint(p.color)];
+        if (p.description != null) style.description = p.description;
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { id: style.id, name: style.name } };
+      });
+
+    case "delete_style":
+      if (!p.styleId) return Promise.reject(new Error("styleId is required"));
+      return figma.getStyleByIdAsync(p.styleId).then(function(style) {
+        if (!style) throw new Error("Style not found: " + p.styleId);
+        style.remove();
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { styleId: p.styleId, deleted: true } };
+      });
+
+    case "apply_style_to_node":
+      if (!nodeId) return Promise.reject(new Error("nodeId is required"));
+      if (!p.styleId) return Promise.reject(new Error("styleId is required"));
+      return Promise.all([
+        figma.getNodeByIdAsync(nodeId),
+        figma.getStyleByIdAsync(p.styleId),
+      ]).then(function(pair) {
+        var node = pair[0];
+        var style = pair[1];
+        if (!node) throw new Error("Node not found: " + nodeId);
+        if (!style) throw new Error("Style not found: " + p.styleId);
+        var target = p.target || "fill";
+        if (style.type === "PAINT") {
+          if (target === "stroke") {
+            if (!("strokeStyleId" in node)) throw new Error("Node does not support stroke styles");
+            return node.setStrokeStyleIdAsync(p.styleId).then(function() {
+              figma.commitUndo();
+              return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, styleId: p.styleId, styleType: style.type } };
+            });
+          }
+          if (!("fillStyleId" in node)) throw new Error("Node does not support fill styles");
+          return node.setFillStyleIdAsync(p.styleId).then(function() {
+            figma.commitUndo();
+            return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, styleId: p.styleId, styleType: style.type } };
+          });
+        }
+        if (style.type === "TEXT" && "setTextStyleIdAsync" in node) {
+          return node.setTextStyleIdAsync(p.styleId).then(function() {
+            figma.commitUndo();
+            return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, styleId: p.styleId, styleType: style.type } };
+          });
+        }
+        if (style.type === "EFFECT" && "setEffectStyleIdAsync" in node) {
+          return node.setEffectStyleIdAsync(p.styleId).then(function() {
+            figma.commitUndo();
+            return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, styleId: p.styleId, styleType: style.type } };
+          });
+        }
+        throw new Error("Unsupported style type for node: " + style.type);
+      });
+
+    case "set_effects":
+      if (!nodeId) return Promise.reject(new Error("nodeId is required"));
+      if (!Array.isArray(p.effects)) return Promise.reject(new Error("effects array is required"));
+      return figma.getNodeByIdAsync(nodeId).then(function(node) {
+        if (!node || !("effects" in node)) throw new Error("Node does not support effects");
+        node.effects = p.effects.map(mapEffectInput);
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, effectCount: node.effects.length } };
+      });
+
+    case "bind_variable_to_node":
+      if (!nodeId) return Promise.reject(new Error("nodeId is required"));
+      if (!p.variableId) return Promise.reject(new Error("variableId is required"));
+      if (!p.field) return Promise.reject(new Error("field is required"));
+      return Promise.all([
+        figma.getNodeByIdAsync(nodeId),
+        figma.variables.getVariableByIdAsync(p.variableId),
+      ]).then(function(pair) {
+        var bindNode = pair[0];
+        var variable = pair[1];
+        if (!bindNode) throw new Error("Node not found: " + nodeId);
+        if (!variable) throw new Error("Variable not found: " + p.variableId);
+        if (p.field === "fillColor" && "fills" in bindNode) {
+          var fills = bindNode.fills.slice();
+          var baseFill = fills.length > 0 ? fills[0] : makeSolidPaint("#000000");
+          bindNode.fills = [figma.variables.setBoundVariableForPaint(baseFill, "color", variable)];
+        } else if (p.field === "strokeColor" && "strokes" in bindNode) {
+          var strokes = bindNode.strokes.slice();
+          var baseStroke = strokes.length > 0 ? strokes[0] : makeSolidPaint("#000000");
+          bindNode.strokes = [figma.variables.setBoundVariableForPaint(baseStroke, "color", variable)];
+        } else if (p.field in bindNode && typeof bindNode.setBoundVariable === "function") {
+          bindNode.setBoundVariable(p.field, variable);
+        } else {
+          throw new Error("Node does not support field: " + p.field);
+        }
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { id: bindNode.id, name: bindNode.name, variableId: p.variableId, field: p.field } };
+      });
+
+    default:
+      return Promise.resolve(null);
+  }
+}
+
+function handleMcpWriteVariableRequest(request) {
+  var p = request.params || {};
+
+  switch (request.type) {
+    case "create_variable_collection":
+      if (!p.name) return Promise.reject(new Error("name is required"));
+      var collection = figma.variables.createVariableCollection(p.name);
+      if (p.initialModeName && collection.modes.length > 0) {
+        collection.renameMode(collection.modes[0].modeId, p.initialModeName);
+      }
+      figma.commitUndo();
+      return Promise.resolve({
+        type: request.type,
+        requestId: request.requestId,
+        data: {
+          id: collection.id,
+          name: collection.name,
+          modes: collection.modes.map(function(mode) { return { modeId: mode.modeId, name: mode.name }; }),
+        },
+      });
+
+    case "add_variable_mode":
+      if (!p.collectionId) return Promise.reject(new Error("collectionId is required"));
+      if (!p.modeName) return Promise.reject(new Error("modeName is required"));
+      return figma.variables.getVariableCollectionByIdAsync(p.collectionId).then(function(coll) {
+        if (!coll) throw new Error("Collection not found: " + p.collectionId);
+        var modeId = coll.addMode(p.modeName);
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { collectionId: p.collectionId, modeId: modeId, modeName: p.modeName } };
+      });
+
+    case "create_variable":
+      if (!p.name) return Promise.reject(new Error("name is required"));
+      if (!p.collectionId) return Promise.reject(new Error("collectionId is required"));
+      if (!p.type) return Promise.reject(new Error("type is required"));
+      return figma.variables.getVariableCollectionByIdAsync(p.collectionId).then(function(coll) {
+        if (!coll) throw new Error("Collection not found: " + p.collectionId);
+        var variable = figma.variables.createVariable(p.name, coll, p.type);
+        if (p.value != null && coll.modes.length > 0) {
+          variable.setValueForMode(coll.modes[0].modeId, parseVariableValue(p.type, p.value));
+        }
+        figma.commitUndo();
+        return {
+          type: request.type,
+          requestId: request.requestId,
+          data: { id: variable.id, name: variable.name, resolvedType: variable.resolvedType, collectionId: p.collectionId },
+        };
+      });
+
+    case "set_variable_value":
+      if (!p.variableId) return Promise.reject(new Error("variableId is required"));
+      if (!p.modeId) return Promise.reject(new Error("modeId is required"));
+      if (p.value == null) return Promise.reject(new Error("value is required"));
+      return figma.variables.getVariableByIdAsync(p.variableId).then(function(variable) {
+        if (!variable) throw new Error("Variable not found: " + p.variableId);
+        variable.setValueForMode(p.modeId, parseVariableValue(variable.resolvedType, p.value));
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { variableId: variable.id, name: variable.name, modeId: p.modeId } };
+      });
+
+    case "delete_variable":
+      if (p.variableId) {
+        return figma.variables.getVariableByIdAsync(p.variableId).then(function(variable) {
+          if (!variable) throw new Error("Variable not found: " + p.variableId);
+          variable.remove();
+          figma.commitUndo();
+          return { type: request.type, requestId: request.requestId, data: { variableId: p.variableId, deleted: true } };
+        });
+      }
+      if (p.collectionId) {
+        return figma.variables.getVariableCollectionByIdAsync(p.collectionId).then(function(coll) {
+          if (!coll) throw new Error("Collection not found: " + p.collectionId);
+          coll.remove();
+          figma.commitUndo();
+          return { type: request.type, requestId: request.requestId, data: { collectionId: p.collectionId, deleted: true } };
+        });
+      }
+      return Promise.reject(new Error("variableId or collectionId is required"));
+
+    default:
+      return Promise.resolve(null);
+  }
+}
+
+function handleMcpWritePrototypeRequest(request) {
+  var p = request.params || {};
+  var nodeId = request.nodeIds && request.nodeIds[0];
+
+  switch (request.type) {
+    case "set_reactions":
+      if (!nodeId) return Promise.reject(new Error("nodeId is required"));
+      return figma.getNodeByIdAsync(nodeId).then(function(node) {
+        if (!node || !("reactions" in node)) throw new Error("Node does not support reactions");
+        var incoming = parseJsonArray(p.reactions).map(buildReactionPayload);
+        var current = node.reactions || [];
+        var finalReactions = p.mode === "append" ? current.concat(incoming) : incoming;
+        return setNodeReactions(node, finalReactions).then(function() {
+          figma.commitUndo();
+          return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, reactionCount: finalReactions.length } };
+        });
+      });
+
+    case "remove_reactions":
+      if (!nodeId) return Promise.reject(new Error("nodeId is required"));
+      return figma.getNodeByIdAsync(nodeId).then(function(node) {
+        if (!node || !("reactions" in node)) throw new Error("Node does not support reactions");
+        var existing = node.reactions || [];
+        var indices = parseJsonArray(p.indices);
+        var updated;
+        if (p.indices == null || indices.length === 0) {
+          updated = [];
+        } else {
+          updated = [];
+          for (var ri = 0; ri < existing.length; ri++) {
+            if (indices.indexOf(ri) < 0) updated.push(existing[ri]);
+          }
+        }
+        return setNodeReactions(node, updated).then(function() {
+          figma.commitUndo();
+          return {
+            type: request.type,
+            requestId: request.requestId,
+            data: { id: node.id, name: node.name, removed: existing.length - updated.length, reactionCount: updated.length },
+          };
+        });
+      });
+
     default:
       return Promise.resolve(null);
   }
@@ -1664,6 +2299,15 @@ function handleMcpRequest(request) {
   }).then(function(result) {
     if (result) return result;
     return handleMcpWriteRequest(request);
+  }).then(function(result) {
+    if (result) return result;
+    return handleMcpWriteStyleRequest(request);
+  }).then(function(result) {
+    if (result) return result;
+    return handleMcpWriteVariableRequest(request);
+  }).then(function(result) {
+    if (result) return result;
+    return handleMcpWritePrototypeRequest(request);
   });
 }
 
