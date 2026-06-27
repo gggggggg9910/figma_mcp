@@ -1,0 +1,25 @@
+# Go build artifacts
+/bin/
+/dist/
+
+# Plugin
+plugin/node_modules/
+
+# AI / local tooling
+ai/
+CLAUDE.md
+.claude
+.code-review-graph
+.mcp.json
+.mcpregistry_github_token
+.mcpregistry_registry_token
+
+# OS
+.DS_Store
+Thumbs.db
+
+output/
+example/
+.vscode/
+release/
+localonly/
