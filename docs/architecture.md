@@ -21,7 +21,7 @@
 
 ### figma-mcp-adapter
 
-stdio MCP 服务器。Cursor/Codex 启动此进程；它检测 daemon 是否运行，必要时拉起，再通过 `/rpc` 转发工具调用。
+stdio MCP 服务器。**Codex、Cursor** 等 AI 工具启动此进程；它检测 daemon 是否运行，必要时拉起，再通过 `/rpc` 转发工具调用。
 
 ### Figma 插件
 

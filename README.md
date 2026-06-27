@@ -1,6 +1,14 @@
 # Figma MCP Go（4swGame 定制版）
 
-本地 Figma MCP 服务 + Helper 守护进程 + Figma Desktop 插件，供 **Cursor / Codex** 读写 Figma，并为 **Unity TrackMan** 提供 REST 兼容的本地代理（替代 `api.figma.com`，无配额限制）。
+本地 Figma MCP 服务 + Helper 守护进程 + Figma Desktop 插件。面向三类客户端：
+
+| 客户端 | 用途 |
+|--------|------|
+| **Codex** | MCP stdio，读写 Figma 设计（无 REST 配额） |
+| **Cursor** | MCP stdio，同上 |
+| **Unity TrackMan** | REST 兼容本地代理（`http://127.0.0.1:1994/v1`，替代 `api.figma.com`） |
+
+同一套 `figma-helper-daemon` + Figma 插件可同时服务上述工具，无需重复启动。
 
 基于上游 [vkhanhqui/figma-mcp-go](https://github.com/vkhanhqui/figma-mcp-go) 扩展，增加了 TrackMan 导出桥接与本机 plain ES5 插件构建链。
 
@@ -10,7 +18,7 @@
 Figma_MCP_Go/
   cmd/
     figma-helper-daemon/   # HTTP + WebSocket 守护进程（:1994）
-    figma-mcp-adapter/     # stdio MCP 适配器（Cursor/Codex）
+    figma-mcp-adapter/     # stdio MCP 适配器（Codex / Cursor 等）
     figma-mcp-go/          # 一体化入口（可选）
   internal/                # Go：MCP 工具、TrackMan REST 代理、插件桥
   plugin/
@@ -24,7 +32,7 @@ Figma_MCP_Go/
 ## 架构
 
 ```text
-Cursor / Codex (MCP stdio)
+Codex / Cursor / 其他 MCP 客户端 (stdio)
   -> figma-mcp-adapter
   -> figma-helper-daemon (:1994)
        /ws              -> Figma 插件（MCP 命令）
@@ -34,7 +42,7 @@ Cursor / Codex (MCP stdio)
 
 Unity TrackMan
   -> http://127.0.0.1:1994/v1/...
-  -> 同上守护进程
+  -> 同上守护进程（与 MCP 共用，无需第二个 helper）
 ```
 
 职责划分：
@@ -93,9 +101,27 @@ $env:FIGMA_PLUGIN_DEPLOY_PATH = "D:\Program Files\Figma\plugin\dist\code.js"
 健康检查：`http://127.0.0.1:1994/health`  
 状态：`http://127.0.0.1:1994/status`
 
-### 4. 配置 Cursor MCP
+### 4. 配置 MCP（Codex / Cursor）
 
-`.cursor/mcp.json` 或项目 MCP 配置：
+适配器路径（按本机实际位置修改）：
+
+```text
+E:\gameProject\Figma\Figma_MCP_Go\bin\figma-mcp-adapter.exe
+```
+
+适配器会自动检测 `/ping`，必要时拉起 `figma-helper-daemon`。
+
+**Codex CLI**
+
+```bash
+codex mcp add figma-mcp-go -- "E:\gameProject\Figma\Figma_MCP_Go\bin\figma-mcp-adapter.exe"
+```
+
+或在 Codex 项目/全局 MCP 配置中写入等价 `command` + `args`。
+
+**Cursor**
+
+`.cursor/mcp.json` 或 VS Code `mcp.json`：
 
 ```json
 {
@@ -108,7 +134,7 @@ $env:FIGMA_PLUGIN_DEPLOY_PATH = "D:\Program Files\Figma\plugin\dist\code.js"
 }
 ```
 
-适配器会自动检测 `/ping`，必要时拉起 `figma-helper-daemon`。
+**其他 MCP 工具**（Claude Desktop、VS Code Copilot 等）：同样指向 `figma-mcp-adapter.exe` 即可，协议为 stdio MCP。
 
 ### 5. Unity TrackMan
 

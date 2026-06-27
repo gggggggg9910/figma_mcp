@@ -16,7 +16,7 @@
 - TrackMan REST 兼容代理（`/v1/*`、`/assets/*`）
 - `code.trackman.plain.js` 稳定插件入口
 - GROUP clone 导出、paths 优先导出
-- Unity 4swGame 集成文档与脚本
+- Unity 4swGame / Codex / Cursor 集成文档与脚本
 
 上游完整 README 原文见本目录复制版本：[upstream-readme.md](upstream-readme.md)（自上游 README 快照，仅供对照）。
 

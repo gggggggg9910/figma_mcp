@@ -61,7 +61,7 @@ plain 插件已实现（对齐 `export-node-bytes.ts` / `trackman.ts`）：
 1. 在 `trackman.ts` 或上游 handler 中验证逻辑
 2. 将等价 ES5 函数并入 `code.trackman.plain.js`
 3. `npm run build:trackman`，Figma 中 `Ctrl+Alt+P` 重载插件
-4. 通过 Cursor MCP 或 `/rpc` 验证
+4. 通过 Codex / Cursor MCP 或 `/rpc` 验证
 
 勿通过 `build:full` 一次性打包验证。
 
