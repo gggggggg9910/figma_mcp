@@ -1,5 +1,32 @@
 var REST_EXPORT_SETTINGS = { format: "JSON_REST_V1" };
-var EXPORT_TIMEOUT_MS = 30000;
+var EXPORT_TIMEOUT_MS = 180000;
+var TRACKMAN_FILE_EXPORT_TIMEOUT_MS = 90000;
+var MAIN_REQUEST_INTERVAL_MS = 500;
+var MAIN_REQUEST_WATCHDOG_MS = 90000;
+var exportQueue = Promise.resolve();
+var mainRequestQueue = [];
+var mainFastRequestQueue = [];
+var mainRequestProcessing = false;
+var mainRequestStartedAt = 0;
+var cancelledRequestIds = {};
+var currentMainRequestId = null;
+var TRACKMAN_NODE_EXPORT_TIMEOUT_MS = 45000;
+var TRACKMAN_NODE_ASSET_TIMEOUT_MS = 45000;
+
+function enqueueExport(work) {
+  var result = exportQueue.then(work);
+  exportQueue = result.then(
+    function() { return undefined; },
+    function() { return undefined; }
+  );
+  return result;
+}
+
+function isFastMainRequest(request) {
+  if (!request || !request.type) return false;
+  var type = request.type;
+  return type === "trackman_export_nodes" || type === "trackman_export_probe";
+}
 
 function isExportableNode(node) {
   return node && node.type !== "DOCUMENT" && node.type !== "PAGE";
@@ -28,7 +55,10 @@ function exportRestNode(node) {
   if (!isExportableNode(node)) {
     throw new Error("Node " + (node && node.id ? node.id : "") + " is not exportable");
   }
-  return withTimeout(node.exportAsync(REST_EXPORT_SETTINGS), "rest:" + node.id, 90000);
+  // Leaf-level queue — same pattern as exportTrackmanNodeAsset (PNG). Do not also wrap the handler.
+  return enqueueExport(function() {
+    return withTimeout(node.exportAsync(REST_EXPORT_SETTINGS), "rest:" + node.id, 90000);
+  });
 }
 
 function getNodesByIds(nodeIds) {
@@ -60,50 +90,59 @@ function findDescendantByName(root, name) {
   return null;
 }
 
-function findNodeByPath(path) {
-  var segments = path.split("/").filter(function(segment) { return segment.length > 0; });
-  if (segments.length === 0) return null;
-
-  var page = null;
+function findPageByName(pageName) {
   for (var i = 0; i < figma.root.children.length; i++) {
     var child = figma.root.children[i];
-    if (child.type === "PAGE" && child.name === segments[0]) {
-      page = child;
-      break;
-    }
+    if (child.type === "PAGE" && child.name === pageName) return child;
   }
-  if (!page) return null;
-
-  var current = page;
-  for (var index = 1; index < segments.length; index += 1) {
-    var segment = segments[index];
-    var next = null;
-    for (var j = 0; j < current.children.length; j++) {
-      if (current.children[j].name === segment) {
-        next = current.children[j];
-        break;
-      }
-    }
-    if (!next || !isExportableNode(next)) {
-      if (index === segments.length - 1) return findDescendantByName(page, segment);
-      return null;
-    }
-    current = next;
-  }
-
-  return isExportableNode(current) ? current : null;
+  return null;
 }
 
-function findNodesByPaths(paths) {
-  var nodes = [];
+function findNodeByPathAsync(path) {
+  var segments = path.split("/").filter(function(segment) { return segment.length > 0; });
+  if (segments.length === 0) return Promise.resolve(null);
+
+  var page = findPageByName(segments[0]);
+  if (!page) return Promise.resolve(null);
+
+  return page.loadAsync().then(function() {
+    var current = page;
+    for (var index = 1; index < segments.length; index += 1) {
+      var segment = segments[index];
+      var next = null;
+      for (var j = 0; j < current.children.length; j++) {
+        if (current.children[j].name === segment) {
+          next = current.children[j];
+          break;
+        }
+      }
+      if (!next || !isExportableNode(next)) {
+        if (index === segments.length - 1) return findDescendantByName(page, segment);
+        return null;
+      }
+      current = next;
+    }
+
+    return isExportableNode(current) ? current : null;
+  });
+}
+
+function findNodesByPathsAsync(paths) {
+  var chain = Promise.resolve([]);
   var seen = {};
   for (var i = 0; i < paths.length; i++) {
-    var node = findNodeByPath(paths[i]);
-    if (!node || seen[node.id]) continue;
-    seen[node.id] = true;
-    nodes.push(node);
+  (function(path) {
+      chain = chain.then(function(nodes) {
+        return findNodeByPathAsync(path).then(function(node) {
+          if (!node || seen[node.id]) return nodes;
+          seen[node.id] = true;
+          nodes.push(node);
+          return nodes;
+        });
+      });
+    })(paths[i]);
   }
-  return nodes;
+  return chain;
 }
 
 function getDefaultExportNodes() {
@@ -130,17 +169,23 @@ function buildFilePayload(nodes) {
     var group = pageGroups[pageId];
     var pageChildren = [];
 
-    group.nodes.forEach(function(node) {
-      chain = chain.then(function() {
-        return exportRestNode(node).then(function(payload) {
-          if (payload.document) pageChildren.push(payload.document);
-          mergeMap(components, payload.components);
-          mergeMap(componentSets, payload.componentSets);
-          mergeMap(styles, payload.styles);
-          if (payload.schemaVersion) schemaVersion = payload.schemaVersion;
-        }).catch(function(error) {
-          console.warn("[trackman] export REST node failed", node.id, error);
+    chain = chain.then(function() {
+      return group.page.loadAsync().then(function() {
+        var nodeChain = Promise.resolve();
+        group.nodes.forEach(function(node) {
+          nodeChain = nodeChain.then(function() {
+            return exportRestNode(node).then(function(payload) {
+              if (payload.document) pageChildren.push(payload.document);
+              mergeMap(components, payload.components);
+              mergeMap(componentSets, payload.componentSets);
+              mergeMap(styles, payload.styles);
+              if (payload.schemaVersion) schemaVersion = payload.schemaVersion;
+            }).catch(function(error) {
+              console.warn("[trackman] export REST node failed", node.id, error);
+            });
+          });
         });
+        return nodeChain;
       });
     });
 
@@ -191,17 +236,56 @@ function getRequestPaths(request) {
   return request.params.paths.filter(function(path) { return !!path; });
 }
 
-function exportFile(request) {
+function navigateToPageAsync(pageName) {
+  var page = findPageByName(pageName);
+  if (!page) return Promise.reject(new Error("Page not found: " + pageName));
+  var previousPageName = figma.currentPage.name;
+  return page.loadAsync().then(function() {
+    return figma.setCurrentPageAsync(page).then(function() {
+      return {
+        pageId: page.id,
+        pageName: page.name,
+        previousPageName: previousPageName,
+      };
+    });
+  });
+}
+
+function ensurePagesForPathsAsync(paths) {
+  var pageNames = [];
+  var seen = {};
+  for (var i = 0; i < paths.length; i += 1) {
+    var segments = paths[i].split("/").filter(function(segment) { return segment.length > 0; });
+    if (segments.length === 0) continue;
+    var pageName = segments[0];
+    if (seen[pageName]) continue;
+    seen[pageName] = true;
+    pageNames.push(pageName);
+  }
+
+  var chain = Promise.resolve();
+  for (var j = 0; j < pageNames.length; j += 1) {
+    (function(name) {
+      chain = chain.then(function() { return navigateToPageAsync(name); });
+    })(pageNames[j]);
+  }
+  return chain;
+}
+
+function exportFileCore(request) {
   var requestedIds = getRequestNodeIds(request);
   var requestedPaths = getRequestPaths(request);
   var nodesPromise;
 
   if (requestedPaths.length > 0) {
-    var pathNodes = findNodesByPaths(requestedPaths);
-    if (pathNodes.length === 0) {
-      return Promise.reject(new Error("Cannot find nodes at: " + requestedPaths.join(", ")));
-    }
-    nodesPromise = Promise.resolve(pathNodes);
+    nodesPromise = ensurePagesForPathsAsync(requestedPaths).then(function() {
+      return findNodesByPathsAsync(requestedPaths);
+    }).then(function(pathNodes) {
+      if (pathNodes.length === 0) {
+        throw new Error("Cannot find nodes at: " + requestedPaths.join(", "));
+      }
+      return pathNodes;
+    });
   } else if (requestedIds.length > 0) {
     nodesPromise = getNodesByIds(requestedIds);
   } else {
@@ -265,8 +349,20 @@ function getVisibleImageFill(node) {
   return null;
 }
 
+function hasRasterizePngSuffix(name) {
+  return !!name && (name.endsWith("_png9") || name.endsWith("_png"));
+}
+
+function isButtonBackgroundLayerName(name) {
+  return name === "bg_png" || name === "bg";
+}
+
+function shouldRasterizeAsPng(node) {
+  return hasRasterizePngSuffix(node.name);
+}
+
 function shouldCloneExport(node) {
-  return node.type === "GROUP" || node.type === "BOOLEAN_OPERATION" || node.type === "VECTOR";
+  return node.type === "GROUP" || node.type === "BOOLEAN_OPERATION" || node.type === "VECTOR" || hasRasterizePngSuffix(node.name);
 }
 
 function exportNodeBytes(node, settings) {
@@ -289,8 +385,8 @@ function exportNodeBytes(node, settings) {
   var frame = figma.createFrame();
   frame.name = "__figma_mcp_export_temp__";
   frame.resize(Math.max(1, bounds.width), Math.max(1, bounds.height));
-  frame.x = bounds.x;
-  frame.y = bounds.y;
+  frame.x = 100000;
+  frame.y = 100000;
   frame.fills = [];
   frame.strokes = [];
   frame.clipsContent = false;
@@ -307,16 +403,20 @@ function exportNodeBytes(node, settings) {
   });
 }
 
+// trackman_export_nodes runs on deferred main queue — do not also enqueue on exportQueue (REST get_file uses that).
 function exportTrackmanNodeAsset(node, format, scale) {
   if (format === "SVG") {
-    return withTimeout(node.exportAsync({ format: "SVG" }), "svg:" + node.id, EXPORT_TIMEOUT_MS).then(function(bytes) {
+    return withTimeout(node.exportAsync({ format: "SVG" }), "svg:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(bytes) {
       return { bytes: bytes, method: "svg" };
     });
   }
 
   var imageFill = getVisibleImageFill(node);
-  if (imageFill && imageFill.imageHash) {
-    return withTimeout(figma.getImageByHashAsync(imageFill.imageHash), "imageHash:" + node.id, EXPORT_TIMEOUT_MS).then(function(bytes) {
+  if (!shouldRasterizeAsPng(node) && imageFill && imageFill.imageHash) {
+    return withTimeout(figma.getImageByHashAsync(imageFill.imageHash), "imageHash:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(bytes) {
+      if (!bytes || bytes.length < 32) {
+        throw new Error("imageHash export produced empty bytes");
+      }
       return { bytes: bytes, method: "imageHash" };
     }).catch(function(error) {
       console.warn("[trackman] imageHash export failed, falling back", node.id, error);
@@ -333,23 +433,29 @@ function exportTrackmanNodeAssetPng(node, scale) {
     constraint: { type: "SCALE", value: scale > 0 ? scale : 1 },
   };
 
+  if (isButtonBackgroundLayerName(node.name)) {
+    return withTimeout(node.exportAsync(settings), "direct:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(bytes) {
+      return { bytes: bytes, method: "direct" };
+    }).catch(function(error) {
+      console.warn("[trackman] direct bg_png export failed, trying clone frame", node.id, error);
+      return withTimeout(exportNodeBytes(node, settings), "clone:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(bytes) {
+        return { bytes: bytes, method: "clone" };
+      });
+    });
+  }
+
   if (shouldCloneExport(node)) {
-    return exportNodeBytes(node, settings).then(function(bytes) {
+    return withTimeout(exportNodeBytes(node, settings), "clone:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(bytes) {
       return { bytes: bytes, method: "clone" };
     });
   }
 
-  return withTimeout(node.exportAsync(settings), "direct:" + node.id, EXPORT_TIMEOUT_MS).then(function(bytes) {
-    if (bytes.length < 128) {
-      return exportNodeBytes(node, settings).then(function(cloned) {
-        return { bytes: cloned, method: "clone-small-direct" };
-      });
-    }
+  return withTimeout(node.exportAsync(settings), "direct:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(bytes) {
     return { bytes: bytes, method: "direct" };
   }).catch(function(error) {
     console.warn("[trackman] direct PNG export failed, trying clone frame", node.id, error);
-    return exportNodeBytes(node, settings).then(function(bytes) {
-      return { bytes: bytes, method: "clone-fallback" };
+    return withTimeout(exportNodeBytes(node, settings), "clone:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(bytes) {
+      return { bytes: bytes, method: "clone" };
     });
   });
 }
@@ -367,7 +473,7 @@ function exportNodeAssets(request) {
   return getNodesByIds(nodeIds).then(function(nodes) {
     nodes.forEach(function(node) {
       chain = chain.then(function() {
-        return exportTrackmanNodeAsset(node, format, scale).then(function(result) {
+        return withTimeout(exportTrackmanNodeAsset(node, format, scale), "asset:" + node.id, TRACKMAN_NODE_ASSET_TIMEOUT_MS).then(function(result) {
           if (!result.bytes || result.bytes.length < 32) {
             throw new Error("export produced empty bytes via " + result.method);
           }
@@ -389,7 +495,7 @@ function exportNodeAssets(request) {
     return chain;
   }).then(function() {
     if (exports.length === 0) {
-      console.warn("[trackman] export node assets produced no results for", nodeIds.join(", "));
+      throw new Error("export node assets produced no results for " + nodeIds.join(", "));
     }
     return { type: request.type, requestId: request.requestId, data: { exports: exports } };
   });
@@ -429,9 +535,14 @@ function makeSolidPaint(colorInput, opacityOverride) {
 
 function getBounds(node) {
   if ("x" in node && "y" in node && "width" in node && "height" in node) {
-    return { x: node.x, y: node.y, width: node.width, height: node.height };
+    return {
+      x: pixelRound(node.x),
+      y: pixelRound(node.y),
+      width: pixelRound(node.width),
+      height: pixelRound(node.height),
+    };
   }
-  return null;
+  return undefined;
 }
 
 function loadTextFont(textNode) {
@@ -579,11 +690,13 @@ function createSelectedRolePanel(request) {
 function handleTrackManRequest(request) {
   switch (request.type) {
     case "trackman_get_file":
-      return exportFile(request);
+      return withTimeout(exportFileCore(request), "trackman_get_file", TRACKMAN_FILE_EXPORT_TIMEOUT_MS);
     case "trackman_get_nodes":
       return exportNodes(request);
     case "trackman_export_nodes":
-      return exportNodeAssets(request);
+      return withTimeout(exportNodeAssets(request), "trackman_export_nodes", TRACKMAN_NODE_EXPORT_TIMEOUT_MS);
+    case "trackman_export_probe":
+      return exportTrackmanProbe(request);
     case "trackman_get_metadata":
       return Promise.resolve({
         type: request.type,
@@ -597,6 +710,15 @@ function handleTrackManRequest(request) {
           pluginVersion: "2026-06-27-selected-role",
         },
       });
+    case "trackman_navigate_to_page": {
+      var pageName = request.params && request.params.pageName ? String(request.params.pageName) : "";
+      if (!pageName) return Promise.reject(new Error("pageName is required"));
+      return enqueueExport(function() {
+        return withTimeout(navigateToPageAsync(pageName), "navigate:" + pageName, 15000);
+      }).then(function(data) {
+        return { type: request.type, requestId: request.requestId, data: data };
+      });
+    }
     case "trackman_create_selected_role_panel":
       return createSelectedRolePanel(request);
     default:
@@ -624,9 +746,14 @@ function makeSolidPaint(colorInput, opacityOverride) {
 
 function getBounds(node) {
   if ("x" in node && "y" in node && "width" in node && "height" in node) {
-    return { x: node.x, y: node.y, width: node.width, height: node.height };
+    return {
+      x: pixelRound(node.x),
+      y: pixelRound(node.y),
+      width: pixelRound(node.width),
+      height: pixelRound(node.height),
+    };
   }
-  return null;
+  return undefined;
 }
 
 function getParentNode(parentId) {
@@ -657,26 +784,511 @@ function applyAutoLayout(frame, p) {
   }
 }
 
-function serializeNode(node, depth) {
-  if (!node || node.type === "DOCUMENT") return null;
-  var result = { id: node.id, name: node.name, type: node.type, bounds: getBounds(node) };
-  if ("visible" in node && node.visible === false) result.visible = false;
-  if ("opacity" in node && node.opacity !== 1) result.opacity = node.opacity;
-  if ("characters" in node) result.characters = node.characters;
-  if (depth > 0 && "children" in node) {
-    result.children = [];
-    for (var i = 0; i < node.children.length; i++) {
-      var child = serializeNode(node.children[i], depth - 1);
-      if (child) result.children.push(child);
+function pixelRound(v) {
+  return Math.round(v * 100) / 100;
+}
+
+function isMixed(value) {
+  return typeof value === "symbol";
+}
+
+function padHex2(n) {
+  var s = n.toString(16);
+  return s.length < 2 ? "0" + s : s;
+}
+
+function toHex(color) {
+  var clamp = function(v) { return Math.min(255, Math.max(0, Math.round(v * 255))); };
+  return "#" + padHex2(clamp(color.r)) + padHex2(clamp(color.g)) + padHex2(clamp(color.b));
+}
+
+function serializePaints(paints) {
+  if (isMixed(paints)) return "mixed";
+  if (!paints || !Array.isArray(paints)) return undefined;
+  var result = [];
+  for (var pi = 0; pi < paints.length; pi++) {
+    var paint = paints[pi];
+    if (paint.type === "SOLID" && "color" in paint) {
+      var hex = toHex(paint.color);
+      var opacity = paint.opacity != null ? paint.opacity : 1;
+      result.push(opacity === 1 ? hex : hex + padHex2(Math.round(opacity * 255)));
     }
-  } else if ("children" in node) {
-    result.childCount = node.children.length;
   }
-  return result;
+  return result.length > 0 ? result : undefined;
+}
+
+function copyObj(src) {
+  var out = {};
+  for (var k in src) {
+    if (Object.prototype.hasOwnProperty.call(src, k)) out[k] = src[k];
+  }
+  return out;
+}
+
+function serializeStyles(node) {
+  var styles = {};
+  var chain = Promise.resolve();
+
+  if ("fills" in node) {
+    if (node.fillStyleId && typeof node.fillStyleId === "string") {
+      chain = chain.then(function() {
+        return figma.getStyleByIdAsync(node.fillStyleId).then(function(style) {
+          if (style) styles.fillStyle = style.name;
+        });
+      });
+    }
+    chain = chain.then(function() {
+      var fills = serializePaints(node.fills);
+      if (fills !== undefined) styles.fills = fills;
+    });
+  }
+
+  if ("strokes" in node) {
+    if (node.strokeStyleId && typeof node.strokeStyleId === "string") {
+      chain = chain.then(function() {
+        return figma.getStyleByIdAsync(node.strokeStyleId).then(function(style) {
+          if (style) styles.strokeStyle = style.name;
+        });
+      });
+    }
+    chain = chain.then(function() {
+      var strokes = serializePaints(node.strokes);
+      if (strokes !== undefined) styles.strokes = strokes;
+    });
+  }
+
+  return chain.then(function() {
+    if ("cornerRadius" in node) {
+      var cr = isMixed(node.cornerRadius) ? "mixed" : node.cornerRadius;
+      if (cr !== 0) styles.cornerRadius = cr;
+    }
+    if ("paddingLeft" in node) {
+      styles.padding = {
+        top: node.paddingTop,
+        right: node.paddingRight,
+        bottom: node.paddingBottom,
+        left: node.paddingLeft,
+      };
+    }
+    return styles;
+  });
+}
+
+function serializeLineHeight(lineHeight) {
+  if (isMixed(lineHeight)) return "mixed";
+  if (!lineHeight || lineHeight.unit === "AUTO") return undefined;
+  return { value: lineHeight.value, unit: lineHeight.unit };
+}
+
+function serializeLetterSpacing(letterSpacing) {
+  if (isMixed(letterSpacing)) return "mixed";
+  if (!letterSpacing || letterSpacing.value === 0) return undefined;
+  return { value: letterSpacing.value, unit: letterSpacing.unit };
+}
+
+function serializeText(node, base) {
+  var fontFamily;
+  var fontStyle;
+  if (isMixed(node.fontName)) {
+    fontFamily = "mixed";
+    fontStyle = "mixed";
+  } else if (node.fontName) {
+    fontFamily = node.fontName.family;
+    fontStyle = node.fontName.style;
+  }
+
+  var textStylePromise = Promise.resolve(undefined);
+  if (node.textStyleId && typeof node.textStyleId === "string") {
+    textStylePromise = figma.getStyleByIdAsync(node.textStyleId).then(function(style) {
+      return style ? style.name : undefined;
+    });
+  }
+
+  return textStylePromise.then(function(textStyleName) {
+    var textStyles = copyObj(base.styles || {});
+    if (textStyleName) textStyles.textStyle = textStyleName;
+    textStyles.fontSize = isMixed(node.fontSize) ? "mixed" : node.fontSize;
+    textStyles.fontFamily = fontFamily;
+    textStyles.fontStyle = fontStyle;
+    textStyles.fontWeight = isMixed(node.fontWeight) ? "mixed" : node.fontWeight;
+    if (!isMixed(node.textDecoration) && node.textDecoration !== "NONE") {
+      textStyles.textDecoration = node.textDecoration;
+    }
+    var lh = serializeLineHeight(node.lineHeight);
+    if (lh !== undefined) textStyles.lineHeight = lh;
+    var ls = serializeLetterSpacing(node.letterSpacing);
+    if (ls !== undefined) textStyles.letterSpacing = ls;
+    textStyles.textAlignHorizontal = isMixed(node.textAlignHorizontal) ? "mixed" : node.textAlignHorizontal;
+    return {
+      id: base.id,
+      name: base.name,
+      type: base.type,
+      bounds: base.bounds,
+      styles: textStyles,
+      characters: node.characters,
+    };
+  });
+}
+
+function serializeNodeFull(node) {
+  if (!node || node.type === "DOCUMENT") return Promise.resolve(null);
+  return serializeStyles(node).then(function(styles) {
+    var base = { id: node.id, name: node.name, type: node.type, bounds: getBounds(node), styles: styles };
+    if (node.type === "TEXT") return serializeText(node, base);
+    if ("children" in node) {
+      var childPromises = [];
+      for (var ci = 0; ci < node.children.length; ci++) {
+        childPromises.push(serializeNodeFull(node.children[ci]));
+      }
+      return Promise.all(childPromises).then(function(children) {
+        base.children = children;
+        return base;
+      });
+    }
+    return base;
+  });
+}
+
+function deduplicateStyles(tree) {
+  var counts = {};
+  function countWalk(node) {
+    if (!node || typeof node !== "object") return;
+    var s = node.styles;
+    if (s) {
+      if (Array.isArray(s.fills)) {
+        var fk = JSON.stringify(s.fills);
+        counts[fk] = (counts[fk] || 0) + 1;
+      }
+      if (Array.isArray(s.strokes)) {
+        var sk = JSON.stringify(s.strokes);
+        counts[sk] = (counts[sk] || 0) + 1;
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (var i = 0; i < node.children.length; i++) countWalk(node.children[i]);
+    }
+  }
+  countWalk(tree);
+
+  var counter = 0;
+  var keyToRef = {};
+  var refs = {};
+  for (var key in counts) {
+    if (counts[key] > 1) {
+      var ref = "s" + (++counter);
+      keyToRef[key] = ref;
+      refs[ref] = JSON.parse(key);
+    }
+  }
+  if (counter === 0) return { tree: tree, globalVars: undefined };
+
+  function replaceWalk(node) {
+    if (!node || typeof node !== "object") return node;
+    var result = node;
+    var s = node.styles;
+    if (s) {
+      var newStyles = s;
+      var changed = false;
+      if (Array.isArray(s.fills)) {
+        var fillRef = keyToRef[JSON.stringify(s.fills)];
+        if (fillRef) { newStyles = copyObj(newStyles); newStyles.fills = fillRef; changed = true; }
+      }
+      if (Array.isArray(s.strokes)) {
+        var strokeRef = keyToRef[JSON.stringify(s.strokes)];
+        if (strokeRef) {
+          if (!changed) newStyles = copyObj(newStyles);
+          newStyles.strokes = strokeRef;
+          changed = true;
+        }
+      }
+      if (changed) { result = copyObj(node); result.styles = newStyles; }
+    }
+    if (Array.isArray(node.children)) {
+      var newChildren = [];
+      var childrenChanged = false;
+      for (var cj = 0; cj < node.children.length; cj++) {
+        var replaced = replaceWalk(node.children[cj]);
+        newChildren.push(replaced);
+        if (replaced !== node.children[cj]) childrenChanged = true;
+      }
+      if (childrenChanged) {
+        if (result === node) result = copyObj(node);
+        result.children = newChildren;
+      }
+    }
+    return result;
+  }
+
+  return { tree: replaceWalk(tree), globalVars: { styles: refs } };
+}
+
+function serializeVariableValue(value) {
+  if (typeof value !== "object" || value === null) return value;
+  if ("type" in value && value.type === "VARIABLE_ALIAS") {
+    return { type: "VARIABLE_ALIAS", id: value.id };
+  }
+  if ("r" in value && "g" in value && "b" in value) {
+    return {
+      type: "COLOR",
+      r: value.r,
+      g: value.g,
+      b: value.b,
+      a: "a" in value ? value.a : 1,
+    };
+  }
+  return value;
+}
+
+function serializeValuesByMode(valuesByMode) {
+  var out = {};
+  for (var modeId in valuesByMode) {
+    if (Object.prototype.hasOwnProperty.call(valuesByMode, modeId)) {
+      out[modeId] = serializeVariableValue(valuesByMode[modeId]);
+    }
+  }
+  return out;
+}
+
+function postProgress(request, progress, message) {
+  figma.ui.postMessage({
+    type: "progress_update",
+    requestId: request.requestId,
+    progress: progress,
+    message: message,
+  });
+  return new Promise(function(resolve) { setTimeout(resolve, 0); });
+}
+
+function extractInstanceOverrides(instanceNode, componentNode) {
+  var overrides = [];
+  if (!instanceNode || !componentNode || !instanceNode.children || !componentNode.children) {
+    return Promise.resolve(overrides);
+  }
+  var chain = Promise.resolve();
+  for (var i = 0; i < instanceNode.children.length; i++) {
+    (function(instChild, compChild) {
+      chain = chain.then(function() {
+        if (!instChild || !compChild) return;
+        var propChanges = {};
+        if ("visible" in instChild && "visible" in compChild && instChild.visible !== compChild.visible) {
+          propChanges.visible = instChild.visible;
+        }
+        if ("opacity" in instChild && "opacity" in compChild && instChild.opacity !== compChild.opacity) {
+          propChanges.opacity = instChild.opacity;
+        }
+        if ("fills" in instChild && "fills" in compChild && !isMixed(instChild.fills) && !isMixed(compChild.fills)) {
+          if (JSON.stringify(instChild.fills) !== JSON.stringify(compChild.fills)) {
+            propChanges.fills = instChild.fills;
+          }
+        }
+
+        if (instChild.type === "TEXT") {
+          var textOverride = { id: instChild.id, name: instChild.name, type: "TEXT" };
+          var hasTextChange = false;
+          if (instChild.characters !== compChild.characters) {
+            textOverride.characters = instChild.characters;
+            hasTextChange = true;
+          }
+          var propKeys = Object.keys(propChanges);
+          for (var pk = 0; pk < propKeys.length; pk++) {
+            textOverride[propKeys[pk]] = propChanges[propKeys[pk]];
+            hasTextChange = true;
+          }
+          if (hasTextChange) overrides.push(textOverride);
+          return;
+        }
+
+        if (instChild.type === "INSTANCE") {
+          return Promise.all([
+            instChild.getMainComponentAsync(),
+            compChild.type === "INSTANCE" ? compChild.getMainComponentAsync() : Promise.resolve(null),
+          ]).then(function(pair) {
+            var nestedMc = pair[0];
+            var compMc = pair[1];
+            if (!nestedMc || !compMc || nestedMc.id !== compMc.id) {
+              var instOverride = {
+                id: instChild.id,
+                name: instChild.name,
+                type: "INSTANCE",
+                mainComponentId: nestedMc ? nestedMc.id : null,
+              };
+              var instKeys = Object.keys(propChanges);
+              for (var ik = 0; ik < instKeys.length; ik++) instOverride[instKeys[ik]] = propChanges[instKeys[ik]];
+              overrides.push(instOverride);
+              return;
+            }
+            if (Object.keys(propChanges).length > 0) {
+              var instOverride2 = {
+                id: instChild.id,
+                name: instChild.name,
+                type: "INSTANCE",
+                mainComponentId: nestedMc.id,
+              };
+              var instKeys2 = Object.keys(propChanges);
+              for (var ik2 = 0; ik2 < instKeys2.length; ik2++) instOverride2[instKeys2[ik2]] = propChanges[instKeys2[ik2]];
+              overrides.push(instOverride2);
+            }
+            return extractInstanceOverrides(instChild, nestedMc).then(function(nested) {
+              for (var ni = 0; ni < nested.length; ni++) overrides.push(nested[ni]);
+            });
+          });
+        }
+
+        var genericKeys = Object.keys(propChanges);
+        if (genericKeys.length > 0) {
+          var genericOverride = { id: instChild.id, name: instChild.name, type: instChild.type };
+          for (var gk = 0; gk < genericKeys.length; gk++) genericOverride[genericKeys[gk]] = propChanges[genericKeys[gk]];
+          overrides.push(genericOverride);
+        }
+        if ("children" in instChild) {
+          return extractInstanceOverrides(instChild, compChild).then(function(nested2) {
+            for (var nj = 0; nj < nested2.length; nj++) overrides.push(nested2[nj]);
+          });
+        }
+      });
+    })(instanceNode.children[i], componentNode.children[i]);
+  }
+  return chain.then(function() { return overrides; });
+}
+
+function buildDesignContext(request) {
+  var depth = request.params && request.params.depth != null ? request.params.depth : 2;
+  var detail = request.params && request.params.detail ? request.params.detail : "full";
+  var dedupeComponents = !!(request.params && request.params.dedupeComponents);
+  var componentDefs = {};
+
+  function serializeForDetail(n) {
+    var minimal = { id: n.id, name: n.name, type: n.type, bounds: getBounds(n) };
+    if (detail === "minimal") return Promise.resolve(minimal);
+    return serializeStyles(n).then(function(styles) {
+      var result = copyObj(minimal);
+      if (styles && Object.keys(styles).length > 0) result.styles = styles;
+      if ("opacity" in n && n.opacity !== 1) result.opacity = n.opacity;
+      if ("visible" in n && !n.visible) result.visible = false;
+      if (detail === "compact") return result;
+      return serializeNodeFull(n);
+    });
+  }
+
+  function serializeWithDepth(node, currentDepth) {
+    if (dedupeComponents && node.type === "INSTANCE") {
+      return node.getMainComponentAsync().then(function(mc) {
+        var defPromise = Promise.resolve();
+        if (mc && !componentDefs[mc.id]) {
+          defPromise = serializeNodeFull(mc).then(function(def) { componentDefs[mc.id] = def; });
+        }
+        return defPromise.then(function() {
+          var props = {};
+          if (node.componentProperties) {
+            var propKeys = Object.keys(node.componentProperties);
+            for (var ppi = 0; ppi < propKeys.length; ppi++) {
+              props[propKeys[ppi]] = node.componentProperties[propKeys[ppi]].value;
+            }
+          }
+          var result = {
+            id: node.id,
+            name: node.name,
+            type: node.type,
+            bounds: getBounds(node),
+            mainComponentId: mc ? mc.id : null,
+          };
+          if (Object.keys(props).length > 0) result.componentProperties = props;
+          return extractInstanceOverrides(node, mc).then(function(overrideList) {
+            if (overrideList.length > 0) result.overrides = overrideList;
+            return result;
+          });
+        });
+      });
+    }
+
+    if (detail === "full") {
+      return serializeNodeFull(node).then(function(serialized) {
+        if (currentDepth >= depth && serialized.children) {
+          var trimmed = copyObj(serialized);
+          delete trimmed.children;
+          trimmed.childCount = node.children ? node.children.length : 0;
+          return trimmed;
+        }
+        if (!serialized.children) return serialized;
+        var childPromises = [];
+        for (var cxi = 0; cxi < serialized.children.length; cxi++) {
+          (function(childId) {
+            childPromises.push(figma.getNodeByIdAsync(childId).then(function(childNode) {
+              if (!childNode || childNode.type === "DOCUMENT") return null;
+              return serializeWithDepth(childNode, currentDepth + 1);
+            }));
+          })(serialized.children[cxi].id);
+        }
+        return Promise.all(childPromises).then(function(serializedChildren) {
+          var filtered = [];
+          for (var fxi = 0; fxi < serializedChildren.length; fxi++) {
+            if (serializedChildren[fxi] != null) filtered.push(serializedChildren[fxi]);
+          }
+          var out = copyObj(serialized);
+          out.children = filtered;
+          return out;
+        });
+      });
+    }
+
+    return serializeForDetail(node).then(function(serialized) {
+      var hasChildren = "children" in node && node.children.length > 0;
+      if (!hasChildren) return serialized;
+      if (currentDepth >= depth) {
+        var limited = copyObj(serialized);
+        limited.childCount = node.children.length;
+        return limited;
+      }
+      var depthPromises = [];
+      for (var di = 0; di < node.children.length; di++) {
+        if (node.children[di].type !== "DOCUMENT") {
+          depthPromises.push(serializeWithDepth(node.children[di], currentDepth + 1));
+        }
+      }
+      return Promise.all(depthPromises).then(function(serializedChildren) {
+        var out2 = copyObj(serialized);
+        out2.children = serializedChildren;
+        return out2;
+      });
+    });
+  }
+
+  var selection = figma.currentPage.selection;
+  var rootsPromise;
+  if (selection.length > 0) {
+    rootsPromise = Promise.all(selection.map(function(selNode) { return serializeWithDepth(selNode, 0); }));
+  } else {
+    rootsPromise = serializeWithDepth(figma.currentPage, 0).then(function(one) { return [one]; });
+  }
+
+  return rootsPromise.then(function(rawContextNodes) {
+    var deduped = deduplicateStyles({ children: rawContextNodes });
+    var data = {
+      fileName: figma.root.name,
+      currentPage: { id: figma.currentPage.id, name: figma.currentPage.name },
+      selectionCount: selection.length,
+      context: deduped.tree.children,
+    };
+    if (Object.keys(componentDefs).length > 0) data.componentDefs = componentDefs;
+    if (deduped.globalVars) data.globalVars = deduped.globalVars;
+    return { type: request.type, requestId: request.requestId, data: data };
+  });
 }
 
 function isTrackmanRequest(type) {
   return typeof type === "string" && type.indexOf("trackman_") === 0;
+}
+
+function needsMainTimerDefer(request) {
+  if (!request || !request.type) return false;
+  var type = request.type;
+  if (type === "get_screenshot" || type === "save_screenshots" || type === "export_frames_to_pdf") return true;
+  // Heavy reads — must not run on figma.ui.onmessage stack (blocks TrackMan export queue).
+  if (type === "get_document" || type === "get_selection" || type === "get_nodes_info" || type === "get_design_context") return true;
+  if (type === "trackman_export_probe" || type === "trackman_export_nodes") return true;
+  if (type === "trackman_get_file" || type === "trackman_get_nodes") return true;
+  if (type === "rasterize_nodes") return true;
+  return false;
 }
 
 function base64ToBytes(base64) {
@@ -726,6 +1338,7 @@ function collectTextNodes(root, out) {
         name: n.name,
         characters: n.characters,
         fontSize: typeof n.fontSize === "symbol" ? "mixed" : n.fontSize,
+        fontName: typeof n.fontName === "symbol" ? "mixed" : n.fontName,
       });
     }
   });
@@ -771,18 +1384,141 @@ function nestTokenPath(root, parts, leaf) {
 
 function mapEffectInput(e) {
   if (e.type === "LAYER_BLUR" || e.type === "BACKGROUND_BLUR") {
-    return { type: e.type, radius: Number(e.radius != null ? e.radius : 4), visible: e.visible !== false };
+    return {
+      type: e.type,
+      radius: Number(e.radius != null ? e.radius : 4),
+      visible: e.visible != null ? e.visible : true,
+    };
   }
-  var rgb = hexToRgb(e.color || "#000000");
-  return {
-    type: e.type,
-    color: { r: rgb.r, g: rgb.g, b: rgb.b, a: e.opacity != null ? Number(e.opacity) : 0.25 },
-    offset: { x: Number(e.offsetX != null ? e.offsetX : 0), y: Number(e.offsetY != null ? e.offsetY : 4) },
-    radius: Number(e.radius != null ? e.radius : 4),
-    spread: Number(e.spread != null ? e.spread : 0),
-    visible: e.visible !== false,
-    blendMode: e.blendMode || "NORMAL",
-  };
+  if (e.type === "DROP_SHADOW" || e.type === "INNER_SHADOW") {
+    var rgb = hexToRgb(e.color || "#000000");
+    return {
+      type: e.type,
+      color: { r: rgb.r, g: rgb.g, b: rgb.b, a: e.opacity != null ? Number(e.opacity) : 0.25 },
+      offset: { x: Number(e.offsetX != null ? e.offsetX : 0), y: Number(e.offsetY != null ? e.offsetY : 4) },
+      radius: Number(e.radius != null ? e.radius : 4),
+      spread: Number(e.spread != null ? e.spread : 0),
+      visible: e.visible != null ? e.visible : true,
+      blendMode: e.blendMode || "NORMAL",
+    };
+  }
+  throw new Error("Unknown effect type: " + e.type + ". Must be DROP_SHADOW, INNER_SHADOW, LAYER_BLUR, or BACKGROUND_BLUR");
+}
+
+function exportScreenshotForNode(node, format, scale) {
+  var upper = String(format || "PNG").toUpperCase();
+  if (upper === "SVG") {
+    return enqueueExport(function() {
+      return withTimeout(node.exportAsync({ format: "SVG" }), "svg:" + node.id, EXPORT_TIMEOUT_MS).then(function(bytes) {
+        return { bytes: bytes };
+      });
+    });
+  }
+  if (upper === "PDF") {
+    return enqueueExport(function() {
+      return withTimeout(node.exportAsync({ format: "PDF" }), "pdf:" + node.id, EXPORT_TIMEOUT_MS).then(function(bytes) {
+        return { bytes: bytes };
+      });
+    });
+  }
+  if (upper === "JPG" || upper === "JPEG") {
+    return enqueueExport(function() {
+      var settings = { format: "JPG", constraint: { type: "SCALE", value: scale > 0 ? scale : 2 } };
+      return withTimeout(node.exportAsync(settings), "jpg:" + node.id, EXPORT_TIMEOUT_MS).then(function(bytes) {
+        return { bytes: bytes };
+      });
+    });
+  }
+  return exportTrackmanNodeAssetPng(node, scale > 0 ? scale : 2).then(function(result) {
+    return { bytes: result.bytes };
+  });
+}
+
+function collectScreenshotTargets(request) {
+  if (request.nodeIds && request.nodeIds.length > 0) {
+    return Promise.all(request.nodeIds.map(function(id) { return figma.getNodeByIdAsync(id); })).then(function(nodes) {
+      return nodes.filter(function(n) { return n !== null && n.type !== "DOCUMENT" && n.type !== "PAGE"; });
+    });
+  }
+  return Promise.resolve(figma.currentPage.selection.slice());
+}
+
+function buildScreenshotResponse(request, targets) {
+  if (targets.length === 0) return Promise.reject(new Error("No nodes to export. Select nodes or provide nodeIds."));
+  var format = request.params && request.params.format ? request.params.format : "PNG";
+  var scale = request.params && request.params.scale != null ? request.params.scale : 2;
+  var exports = [];
+  var chain = Promise.resolve();
+  targets.forEach(function(node) {
+    chain = chain.then(function() {
+      return exportScreenshotForNode(node, format, scale).then(function(result) {
+        exports.push({
+          nodeId: node.id,
+          nodeName: node.name,
+          format: format,
+          base64: figma.base64Encode(result.bytes),
+          width: node.width,
+          height: node.height,
+        });
+      });
+    });
+  });
+  return chain.then(function() {
+    return { type: request.type, requestId: request.requestId, data: { exports: exports } };
+  });
+}
+
+function exportTrackmanProbe(request) {
+  var probeIds = request.nodeIds && request.nodeIds.length
+    ? request.nodeIds
+    : request.params && request.params.ids
+      ? request.params.ids
+      : [];
+  if (probeIds.length === 0) return Promise.reject(new Error("nodeIds is required"));
+  var probeTimeoutMs = Number(request.params && request.params.timeoutMs ? request.params.timeoutMs : EXPORT_TIMEOUT_MS);
+  var probeFormat = request.params && request.params.format === "svg" ? "SVG" : "PNG";
+  var probeScale = Number(request.params && request.params.scale ? request.params.scale : 1);
+  var probeResults = [];
+  return getNodesByIds(probeIds).then(function(nodes) {
+    var chain = Promise.resolve();
+    nodes.forEach(function(node) {
+      chain = chain.then(function() {
+        var started = Date.now();
+        var imageFill = getVisibleImageFill(node);
+        return exportTrackmanNodeAsset(node, probeFormat, probeScale).then(function(result) {
+          probeResults.push({
+            nodeId: node.id,
+            nodeName: node.name,
+            nodeType: node.type,
+            ok: true,
+            method: result.method,
+            elapsedMs: Date.now() - started,
+            byteLength: result.bytes.length,
+            hasImageFill: !!imageFill,
+            imageHash: imageFill ? imageFill.imageHash : null,
+          });
+        }).catch(function(error) {
+          probeResults.push({
+            nodeId: node.id,
+            nodeName: node.name,
+            nodeType: node.type,
+            ok: false,
+            elapsedMs: Date.now() - started,
+            hasImageFill: !!imageFill,
+            imageHash: imageFill ? imageFill.imageHash : null,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      });
+    });
+    return chain;
+  }).then(function() {
+    return {
+      type: request.type,
+      requestId: request.requestId,
+      data: { results: probeResults, timeoutMs: probeTimeoutMs },
+    };
+  });
 }
 
 function findDescendantByNameFrom(root, name) {
@@ -817,11 +1553,9 @@ function handleMcpReadRequest(request) {
       if (!nodeId) return Promise.reject(new Error("nodeIds is required for get_node"));
       return figma.getNodeByIdAsync(nodeId).then(function(node) {
         if (!node || node.type === "DOCUMENT") throw new Error("Node not found: " + nodeId);
-        return {
-          type: request.type,
-          requestId: request.requestId,
-          data: serializeNode(node, 10),
-        };
+        return serializeNodeFull(node).then(function(data) {
+          return { type: request.type, requestId: request.requestId, data: data };
+        });
       });
     }
     case "search_nodes": {
@@ -855,10 +1589,11 @@ function handleMcpReadRequest(request) {
     }
 
     case "get_document":
-      return Promise.resolve({
-        type: request.type,
-        requestId: request.requestId,
-        data: serializeNode(figma.currentPage, 20),
+      return serializeNodeFull(figma.currentPage).then(function(raw) {
+        var deduped = deduplicateStyles(raw);
+        var data = deduped.globalVars ? copyObj(deduped.tree) : deduped.tree;
+        if (deduped.globalVars) data.globalVars = deduped.globalVars;
+        return { type: request.type, requestId: request.requestId, data: data };
       });
 
     case "get_pages":
@@ -872,15 +1607,9 @@ function handleMcpReadRequest(request) {
       });
 
     case "get_selection": {
-      var selected = [];
-      for (var si = 0; si < figma.currentPage.selection.length; si++) {
-        var sn = serializeNode(figma.currentPage.selection[si], 8);
-        if (sn) selected.push(sn);
-      }
-      return Promise.resolve({
-        type: request.type,
-        requestId: request.requestId,
-        data: selected,
+      var selNodes = figma.currentPage.selection;
+      return Promise.all(selNodes.map(function(node) { return serializeNodeFull(node); })).then(function(selected) {
+        return { type: request.type, requestId: request.requestId, data: selected };
       });
     }
 
@@ -888,41 +1617,18 @@ function handleMcpReadRequest(request) {
       var ids = request.nodeIds || [];
       if (ids.length === 0) return Promise.reject(new Error("nodeIds is required for get_nodes_info"));
       return Promise.all(ids.map(function(id) { return figma.getNodeByIdAsync(id); })).then(function(nodes) {
-        var data = [];
+        var valid = [];
         for (var ni = 0; ni < nodes.length; ni++) {
-          if (nodes[ni] && nodes[ni].type !== "DOCUMENT") {
-            var item = serializeNode(nodes[ni], 8);
-            if (item) data.push(item);
-          }
+          if (nodes[ni] && nodes[ni].type !== "DOCUMENT") valid.push(nodes[ni]);
         }
-        return { type: request.type, requestId: request.requestId, data: data };
+        return Promise.all(valid.map(function(n) { return serializeNodeFull(n); })).then(function(data) {
+          return { type: request.type, requestId: request.requestId, data: data };
+        });
       });
     }
 
-    case "get_design_context": {
-      var ctxDepth = request.params && request.params.depth != null ? request.params.depth : 2;
-      var ctxSelection = figma.currentPage.selection;
-      var ctxNodes = [];
-      if (ctxSelection.length > 0) {
-        for (var ci = 0; ci < ctxSelection.length; ci++) {
-          var cn = serializeNode(ctxSelection[ci], ctxDepth);
-          if (cn) ctxNodes.push(cn);
-        }
-      } else {
-        var pageNode = serializeNode(figma.currentPage, ctxDepth);
-        if (pageNode) ctxNodes.push(pageNode);
-      }
-      return Promise.resolve({
-        type: request.type,
-        requestId: request.requestId,
-        data: {
-          fileName: figma.root.name,
-          currentPage: { id: figma.currentPage.id, name: figma.currentPage.name },
-          selectionCount: ctxSelection.length,
-          context: ctxNodes,
-        },
-      });
-    }
+    case "get_design_context":
+      return buildDesignContext(request);
 
     case "get_viewport":
       return Promise.resolve({
@@ -979,13 +1685,15 @@ function handleMcpReadRequest(request) {
       if (!scanRootId) return Promise.reject(new Error("nodeId is required for scan_text_nodes"));
       return figma.getNodeByIdAsync(scanRootId).then(function(root) {
         if (!root) throw new Error("Node not found: " + scanRootId);
-        var textNodes = [];
-        collectTextNodes(root, textNodes);
-        return {
-          type: request.type,
-          requestId: request.requestId,
-          data: { count: textNodes.length, textNodes: textNodes },
-        };
+        return postProgress(request, 10, "Scanning text nodes...").then(function() {
+          var textNodes = [];
+          collectTextNodes(root, textNodes);
+          return {
+            type: request.type,
+            requestId: request.requestId,
+            data: { count: textNodes.length, textNodes: textNodes },
+          };
+        });
       });
     }
 
@@ -996,19 +1704,34 @@ function handleMcpReadRequest(request) {
       if (scanTypes.length === 0) return Promise.reject(new Error("types must be a non-empty array"));
       return figma.getNodeByIdAsync(typeRootId).then(function(root) {
         if (!root) throw new Error("Node not found: " + typeRootId);
-        var matches = [];
-        walkSceneTree(root, function(n) {
-          if (n === root) return;
-          if ("visible" in n && !n.visible) return;
-          if (scanTypes.indexOf(n.type) >= 0) {
-            matches.push({ id: n.id, name: n.name, type: n.type, bounds: getBounds(n) });
-          }
+        return postProgress(request, 10, "Scanning for types: " + scanTypes.join(", ") + "...").then(function() {
+          var matchingNodes = [];
+          walkSceneTree(root, function(n) {
+            if ("visible" in n && !n.visible) return;
+            if (scanTypes.indexOf(n.type) >= 0) {
+              matchingNodes.push({
+                id: n.id,
+                name: n.name,
+                type: n.type,
+                bbox: {
+                  x: "x" in n ? n.x : 0,
+                  y: "y" in n ? n.y : 0,
+                  width: "width" in n ? n.width : 0,
+                  height: "height" in n ? n.height : 0,
+                },
+              });
+            }
+          });
+          return {
+            type: request.type,
+            requestId: request.requestId,
+            data: {
+              count: matchingNodes.length,
+              matchingNodes: matchingNodes,
+              searchedTypes: scanTypes,
+            },
+          };
         });
-        return {
-          type: request.type,
-          requestId: request.requestId,
-          data: { count: matches.length, nodes: matches },
-        };
       });
     }
 
@@ -1038,6 +1761,9 @@ function handleMcpStyleReadRequest(request) {
                 fontSize: s.fontSize,
                 fontFamily: s.fontName ? s.fontName.family : undefined,
                 fontStyle: s.fontName ? s.fontName.style : undefined,
+                textDecoration: s.textDecoration !== "NONE" ? s.textDecoration : undefined,
+                lineHeight: s.lineHeight,
+                letterSpacing: s.letterSpacing,
               };
             }),
             effects: all[2].map(function(s) { return { id: s.id, name: s.name, effects: s.effects }; }),
@@ -1059,11 +1785,17 @@ function handleMcpStyleReadRequest(request) {
                 name: collection.name,
                 modes: collection.modes.map(function(mode) { return { modeId: mode.modeId, name: mode.name }; }),
                 variables: variables.filter(Boolean).map(function(variable) {
+                  var valuesByMode = {};
+                  for (var modeId in variable.valuesByMode) {
+                    if (Object.prototype.hasOwnProperty.call(variable.valuesByMode, modeId)) {
+                      valuesByMode[modeId] = serializeVariableValue(variable.valuesByMode[modeId]);
+                    }
+                  }
                   return {
                     id: variable.id,
                     name: variable.name,
                     resolvedType: variable.resolvedType,
-                    valuesByMode: variable.valuesByMode,
+                    valuesByMode: valuesByMode,
                   };
                 }),
               });
@@ -1078,33 +1810,51 @@ function handleMcpStyleReadRequest(request) {
 
     case "get_local_components": {
       var components = [];
-      var pageChain = Promise.resolve();
-      figma.root.children.forEach(function(page) {
-        pageChain = pageChain.then(function() {
-          return page.loadAsync().then(function() {
-            if (!page.findAllWithCriteria) return;
+      var componentSets = [];
+      var pages = figma.root.children;
+      var pageIndex = 0;
+      function scanNextPage() {
+        if (pageIndex >= pages.length) {
+          return Promise.resolve({
+            type: request.type,
+            requestId: request.requestId,
+            data: {
+              count: components.length,
+              components: components,
+              componentSets: componentSets,
+            },
+          });
+        }
+        var page = pages[pageIndex];
+        return page.loadAsync().then(function() {
+          if (page.findAllWithCriteria) {
             var nodes = page.findAllWithCriteria({ types: ["COMPONENT", "COMPONENT_SET"] });
             for (var i = 0; i < nodes.length; i++) {
               var n = nodes[i];
-              if (n.type === "COMPONENT") {
+              if (n.type === "COMPONENT_SET") {
+                componentSets.push({ id: n.id, name: n.name, key: "key" in n ? n.key : null });
+              } else if (n.type === "COMPONENT") {
                 components.push({
                   id: n.id,
                   name: n.name,
                   key: "key" in n ? n.key : null,
                   componentSetId: n.parent && n.parent.type === "COMPONENT_SET" ? n.parent.id : null,
+                  variantProperties: "variantProperties" in n ? n.variantProperties : null,
                 });
               }
             }
+          }
+          return postProgress(
+            request,
+            Math.round(((pageIndex + 1) / pages.length) * 90) + 1,
+            "Scanned " + page.name + ": " + components.length + " components so far"
+          ).then(function() {
+            pageIndex++;
+            return scanNextPage();
           });
         });
-      });
-      return pageChain.then(function() {
-        return {
-          type: request.type,
-          requestId: request.requestId,
-          data: { count: components.length, components: components },
-        };
-      });
+      }
+      return scanNextPage();
     }
 
     case "get_annotations": {
@@ -1208,7 +1958,7 @@ function handleMcpStyleReadRequest(request) {
                 var modeValues = {};
                 for (var mi = 0; mi < coll.modes.length; mi++) {
                   var mode = coll.modes[mi];
-                  modeValues[mode.name] = variable.valuesByMode[mode.modeId];
+                  modeValues[mode.name] = serializeVariableValue(variable.valuesByMode[mode.modeId]);
                 }
                 nestTokenPath(collTokens, variable.name.split("/"), { type: variable.resolvedType, value: modeValues });
               });
@@ -1221,9 +1971,9 @@ function handleMcpStyleReadRequest(request) {
           paintStyles.forEach(function(style) {
             if (style.paints.length === 1 && style.paints[0].type === "SOLID") {
               var sp = style.paints[0];
-              var hex = "#" + Math.round(sp.color.r * 255).toString(16).padStart(2, "0")
-                + Math.round(sp.color.g * 255).toString(16).padStart(2, "0")
-                + Math.round(sp.color.b * 255).toString(16).padStart(2, "0");
+              var hex = "#" + padHex2(Math.round(sp.color.r * 255))
+                + padHex2(Math.round(sp.color.g * 255))
+                + padHex2(Math.round(sp.color.b * 255));
               nestTokenPath(styleTokens, style.name.split("/"), { type: "COLOR", value: hex });
             }
           });
@@ -1240,61 +1990,11 @@ function handleMcpStyleReadRequest(request) {
 
 function handleMcpExportRequest(request) {
   switch (request.type) {
-    case "get_screenshot": {
-      var format = request.params && request.params.format ? request.params.format : "PNG";
-      var scale = request.params && request.params.scale != null ? request.params.scale : 2;
-      var targets = [];
-      if (request.nodeIds && request.nodeIds.length > 0) {
-        return Promise.all(request.nodeIds.map(function(id) { return figma.getNodeByIdAsync(id); })).then(function(nodes) {
-          for (var i = 0; i < nodes.length; i++) {
-            if (nodes[i] && isExportableNode(nodes[i]) && nodes[i].type !== "PAGE") targets.push(nodes[i]);
-          }
-          if (targets.length === 0) throw new Error("No nodes to export. Select nodes or provide nodeIds.");
-          var exports = [];
-          var exportChain = Promise.resolve();
-          targets.forEach(function(node) {
-            exportChain = exportChain.then(function() {
-              return exportTrackmanNodeAsset(node, format === "SVG" ? "SVG" : "PNG", scale).then(function(result) {
-                exports.push({
-                  nodeId: node.id,
-                  nodeName: node.name,
-                  format: format,
-                  method: result.method,
-                  base64: figma.base64Encode(result.bytes),
-                  width: node.width,
-                  height: node.height,
-                });
-              });
-            });
-          });
-          return exportChain.then(function() {
-            return { type: request.type, requestId: request.requestId, data: { exports: exports } };
-          });
-        });
-      }
-      targets = figma.currentPage.selection.filter(function(n) { return isExportableNode(n) && n.type !== "PAGE"; });
-      if (targets.length === 0) return Promise.reject(new Error("No nodes to export. Select nodes or provide nodeIds."));
-      var directExports = [];
-      var directChain = Promise.resolve();
-      targets.forEach(function(node) {
-        directChain = directChain.then(function() {
-          return exportTrackmanNodeAsset(node, format === "SVG" ? "SVG" : "PNG", scale).then(function(result) {
-            directExports.push({
-              nodeId: node.id,
-              nodeName: node.name,
-              format: format,
-              method: result.method,
-              base64: figma.base64Encode(result.bytes),
-              width: node.width,
-              height: node.height,
-            });
-          });
-        });
+    case "get_screenshot":
+    case "save_screenshots":
+      return collectScreenshotTargets(request).then(function(targets) {
+        return buildScreenshotResponse(request, targets);
       });
-      return directChain.then(function() {
-        return { type: request.type, requestId: request.requestId, data: { exports: directExports } };
-      });
-    }
 
     case "export_frames_to_pdf": {
       var pdfIds = request.nodeIds || [];
@@ -1496,6 +2196,10 @@ function handleMcpWriteRequest(request) {
           return figma.getNodeByIdAsync(nid).then(function(n) {
             if (!n || !("cornerRadius" in n)) { radiusResults.push({ nodeId: nid, error: "unsupported" }); return; }
             if (p.cornerRadius != null) n.cornerRadius = p.cornerRadius;
+            if (p.topLeftRadius != null) n.topLeftRadius = p.topLeftRadius;
+            if (p.topRightRadius != null) n.topRightRadius = p.topRightRadius;
+            if (p.bottomLeftRadius != null) n.bottomLeftRadius = p.bottomLeftRadius;
+            if (p.bottomRightRadius != null) n.bottomRightRadius = p.bottomRightRadius;
             radiusResults.push({ nodeId: nid, cornerRadius: n.cornerRadius });
           });
         });
@@ -1544,8 +2248,12 @@ function handleMcpWriteRequest(request) {
           reparentChain = reparentChain.then(function() {
             return figma.getNodeByIdAsync(nid).then(function(n) {
               if (!n) { reparentResults.push({ nodeId: nid, error: "not found" }); return; }
-              newParent.appendChild(n);
-              reparentResults.push({ nodeId: nid, newParentId: p.parentId });
+              try {
+                newParent.appendChild(n);
+                reparentResults.push({ nodeId: nid, newParentId: p.parentId });
+              } catch (reparentError) {
+                reparentResults.push({ nodeId: nid, error: reparentError.message || String(reparentError) });
+              }
             });
           });
         });
@@ -1754,34 +2462,62 @@ function handleMcpWriteRequest(request) {
       if (!p.find) return Promise.reject(new Error("find is required"));
       if (p.replace === undefined) return Promise.reject(new Error("replace is required"));
       var textRootId = request.nodeIds && request.nodeIds[0];
-      return figma.getNodeByIdAsync(textRootId || figma.currentPage.id).then(function(root) {
-        if (!root) throw new Error("Root node not found");
-        var textNodes = [];
-        collectTextNodes(root, textNodes);
+      var rootPromise = textRootId
+        ? figma.getNodeByIdAsync(textRootId)
+        : Promise.resolve(figma.currentPage);
+      return rootPromise.then(function(root) {
+        if (!root) throw new Error("Root node not found: " + textRootId);
+        var textNodeList = [];
+        collectTextNodes(root, textNodeList);
         var replaceResults = [];
         var replaceChain = Promise.resolve();
-        textNodes.forEach(function(tn) {
+        textNodeList.forEach(function(tn) {
           replaceChain = replaceChain.then(function() {
-            var originalText = tn.characters;
-            var newText = p.useRegex
-              ? originalText.replace(new RegExp(p.find, p.regexFlags || "g"), p.replace)
-              : originalText.split(p.find).join(p.replace);
-            if (newText === originalText) return;
             return figma.getNodeByIdAsync(tn.id).then(function(textNode) {
               if (!textNode || textNode.type !== "TEXT") return;
+              var originalText = textNode.characters;
+              var newText;
+              if (p.useRegex) {
+                try {
+                  newText = originalText.replace(new RegExp(p.find, p.regexFlags || "g"), p.replace);
+                } catch (regexError) {
+                  replaceResults.push({
+                    nodeId: textNode.id,
+                    nodeName: textNode.name,
+                    error: "Invalid regex: " + (regexError.message || String(regexError)),
+                  });
+                  return;
+                }
+              } else {
+                newText = originalText.split(p.find).join(p.replace);
+              }
+              if (newText === originalText) return;
               var fontName = typeof textNode.fontName === "symbol"
                 ? { family: "Inter", style: "Regular" }
                 : textNode.fontName;
               return figma.loadFontAsync(fontName).then(function() {
                 textNode.characters = newText;
-                replaceResults.push({ nodeId: textNode.id, nodeName: textNode.name, replaced: true });
+                replaceResults.push({
+                  nodeId: textNode.id,
+                  nodeName: textNode.name,
+                  oldText: originalText,
+                  newText: newText,
+                });
               });
             });
           });
         });
         return replaceChain.then(function() {
           figma.commitUndo();
-          return { type: request.type, requestId: request.requestId, data: { count: replaceResults.length, results: replaceResults } };
+          var successCount = 0;
+          for (var ri = 0; ri < replaceResults.length; ri++) {
+            if (!replaceResults[ri].error) successCount++;
+          }
+          return {
+            type: request.type,
+            requestId: request.requestId,
+            data: { replaced: successCount, results: replaceResults },
+          };
         });
       });
     }
@@ -1801,10 +2537,15 @@ function handleMcpWriteRequest(request) {
     case "delete_page":
       return resolvePage(p).then(function(page) {
         if (figma.root.children.length <= 1) throw new Error("Cannot delete the only page in the document");
-        var deleted = { id: page.id, name: page.name };
+        var deletedId = page.id;
+        var deletedName = page.name;
         page.remove();
         figma.commitUndo();
-        return { type: request.type, requestId: request.requestId, data: deleted };
+        return {
+          type: request.type,
+          requestId: request.requestId,
+          data: { id: deletedId, name: deletedName, deleted: true },
+        };
       });
 
     case "rename_page":
@@ -1816,18 +2557,44 @@ function handleMcpWriteRequest(request) {
         return {
           type: request.type,
           requestId: request.requestId,
-          data: { id: page.id, oldName: oldName, newName: page.name },
+          data: { id: page.id, oldName: oldName, name: page.name },
         };
       });
 
-    case "reorder_nodes":
-      if (!nodeId || p.index == null) return Promise.reject(new Error("nodeId and index are required"));
-      return figma.getNodeByIdAsync(nodeId).then(function(node) {
-        if (!node || !node.parent) throw new Error("Node not found or has no parent");
-        node.parent.insertChild(Number(p.index), node);
-        figma.commitUndo();
-        return { type: request.type, requestId: request.requestId, data: { id: node.id, index: p.index } };
+    case "reorder_nodes": {
+      if (nodeIds.length === 0) return Promise.reject(new Error("nodeIds is required"));
+      var validOrders = ["bringToFront", "sendToBack", "bringForward", "sendBackward"];
+      if (validOrders.indexOf(p.order) < 0) {
+        return Promise.reject(new Error("order must be bringToFront, sendToBack, bringForward, or sendBackward"));
+      }
+      var reorderResults = [];
+      var reorderChain = Promise.resolve();
+      nodeIds.forEach(function(nid) {
+        reorderChain = reorderChain.then(function() {
+          return figma.getNodeByIdAsync(nid).then(function(n) {
+            if (!n) { reorderResults.push({ nodeId: nid, error: "not found" }); return; }
+            var parent = n.parent;
+            if (!parent || !("children" in parent)) { reorderResults.push({ nodeId: nid, error: "no reorderable parent" }); return; }
+            var siblings = parent.children;
+            var currentIndex = siblings.indexOf(n);
+            var newIndex;
+            switch (p.order) {
+              case "bringToFront": newIndex = siblings.length - 1; break;
+              case "sendToBack": newIndex = 0; break;
+              case "bringForward": newIndex = Math.min(currentIndex + 1, siblings.length - 1); break;
+              case "sendBackward": newIndex = Math.max(currentIndex - 1, 0); break;
+              default: newIndex = currentIndex;
+            }
+            parent.insertChild(newIndex, n);
+            reorderResults.push({ nodeId: nid, index: newIndex });
+          });
+        });
       });
+      return reorderChain.then(function() {
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { results: reorderResults } };
+      });
+    }
 
     case "rasterize_nodes": {
       var scale = Number(p.scale || 2);
@@ -1923,9 +2690,16 @@ function handleMcpWriteRequest(request) {
         var oldName = n.name;
         var newName = oldName;
         if (p.find !== undefined && p.replace !== undefined) {
-          newName = p.useRegex
-            ? oldName.replace(new RegExp(p.find, p.regexFlags || "g"), p.replace)
-            : oldName.split(p.find).join(p.replace);
+          if (p.useRegex) {
+            try {
+              newName = newName.replace(new RegExp(p.find, p.regexFlags || "g"), p.replace);
+            } catch (regexError) {
+              results.push({ nodeId: nid, error: "Invalid regex: " + (regexError.message || String(regexError)) });
+              return;
+            }
+          } else {
+            newName = newName.split(p.find).join(p.replace);
+          }
         }
         if (p.prefix) newName = p.prefix + newName;
         if (p.suffix) newName = newName + p.suffix;
@@ -1950,6 +2724,9 @@ function handleMcpWriteRequest(request) {
         component.y = node.y;
         if ("fills" in node) component.fills = node.fills;
         if ("strokes" in node) component.strokes = node.strokes;
+        if (node.cornerRadius != null && node.cornerRadius !== figma.mixed) {
+          component.cornerRadius = node.cornerRadius;
+        }
         if (node.layoutMode && node.layoutMode !== "NONE") {
           component.layoutMode = node.layoutMode;
           component.paddingTop = node.paddingTop;
@@ -1957,6 +2734,8 @@ function handleMcpWriteRequest(request) {
           component.paddingBottom = node.paddingBottom;
           component.paddingLeft = node.paddingLeft;
           component.itemSpacing = node.itemSpacing;
+          component.primaryAxisAlignItems = node.primaryAxisAlignItems;
+          component.counterAxisAlignItems = node.counterAxisAlignItems;
         }
         var children = node.children.slice();
         for (var ci = 0; ci < children.length; ci++) component.appendChild(children[ci]);
@@ -2013,6 +2792,13 @@ function handleMcpWriteStyleRequest(request) {
           textStyle.fontName = { family: family, style: fontStyle };
           if (p.fontSize != null) textStyle.fontSize = Number(p.fontSize);
           if (p.description) textStyle.description = p.description;
+          if (p.textDecoration && p.textDecoration !== "NONE") textStyle.textDecoration = p.textDecoration;
+          if (p.lineHeightValue != null) {
+            textStyle.lineHeight = { value: Number(p.lineHeightValue), unit: p.lineHeightUnit || "PIXELS" };
+          }
+          if (p.letterSpacingValue != null) {
+            textStyle.letterSpacing = { value: Number(p.letterSpacingValue), unit: p.letterSpacingUnit || "PIXELS" };
+          }
           figma.commitUndo();
           return { type: request.type, requestId: request.requestId, data: { id: textStyle.id, name: textStyle.name } };
         });
@@ -2048,6 +2834,48 @@ function handleMcpWriteStyleRequest(request) {
         effectStyle.effects = [effect];
         figma.commitUndo();
         return { type: request.type, requestId: request.requestId, data: { id: effectStyle.id, name: effectStyle.name } };
+      });
+    }
+
+    case "create_grid_style": {
+      if (!p.name) return Promise.reject(new Error("name is required"));
+      return figma.getLocalGridStylesAsync().then(function(styles) {
+        for (var gi = 0; gi < styles.length; gi++) {
+          if (styles[gi].name === p.name) {
+            return { type: request.type, requestId: request.requestId, data: { id: styles[gi].id, name: styles[gi].name } };
+          }
+        }
+        var pattern = p.pattern || "GRID";
+        var grid;
+        if (pattern === "COLUMNS" || pattern === "ROWS") {
+          grid = {
+            pattern: pattern,
+            count: Number(p.count != null ? p.count : 12),
+            gutterSize: Number(p.gutterSize != null ? p.gutterSize : 16),
+            offset: Number(p.offset != null ? p.offset : 0),
+            alignment: p.alignment || "STRETCH",
+            visible: true,
+          };
+        } else {
+          var gridRgb = hexToRgb(p.color || "#FF0000");
+          grid = {
+            pattern: "GRID",
+            sectionSize: Number(p.sectionSize != null ? p.sectionSize : 8),
+            visible: true,
+            color: {
+              r: gridRgb.r,
+              g: gridRgb.g,
+              b: gridRgb.b,
+              a: p.opacity != null ? Number(p.opacity) : (gridRgb.a !== 1 ? gridRgb.a : 0.1),
+            },
+          };
+        }
+        var gridStyle = figma.createGridStyle();
+        gridStyle.name = p.name;
+        gridStyle.layoutGrids = [grid];
+        if (p.description) gridStyle.description = p.description;
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { id: gridStyle.id, name: gridStyle.name } };
       });
     }
 
@@ -2106,6 +2934,12 @@ function handleMcpWriteStyleRequest(request) {
         }
         if (style.type === "EFFECT" && "setEffectStyleIdAsync" in node) {
           return node.setEffectStyleIdAsync(p.styleId).then(function() {
+            figma.commitUndo();
+            return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, styleId: p.styleId, styleType: style.type } };
+          });
+        }
+        if (style.type === "GRID" && "setGridStyleIdAsync" in node) {
+          return node.setGridStyleIdAsync(p.styleId).then(function() {
             figma.commitUndo();
             return { type: request.type, requestId: request.requestId, data: { id: node.id, name: node.name, styleId: p.styleId, styleType: style.type } };
           });
@@ -2341,6 +3175,84 @@ function handleRequest(request) {
   });
 }
 
+function dequeueNextMainRequest() {
+  if (mainFastRequestQueue.length > 0) return mainFastRequestQueue.shift();
+  if (mainRequestQueue.length > 0) return mainRequestQueue.shift();
+  return null;
+}
+
+function abandonMainRequest(requestId) {
+  if (!requestId) return;
+  cancelledRequestIds[requestId] = true;
+  if (mainRequestProcessing && currentMainRequestId === requestId) {
+    console.warn("[trackman] abandoning blocked main request", requestId);
+    mainRequestProcessing = false;
+    mainRequestStartedAt = 0;
+    currentMainRequestId = null;
+    exportQueue = Promise.resolve();
+    setTimeout(processMainRequestQueue, 0);
+  }
+}
+
+function postRequestResponse(item, response) {
+  if (!response || cancelledRequestIds[item.payload.requestId]) {
+    delete cancelledRequestIds[item.payload.requestId];
+    return;
+  }
+  var outbound = Object.assign({}, response, { channel: item.channel });
+  try {
+    figma.ui.postMessage(outbound);
+  } catch (err) {
+    figma.ui.postMessage({
+      type: response.type,
+      requestId: response.requestId,
+      channel: item.channel,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function processMainRequestQueue() {
+  if (mainRequestProcessing) {
+    var elapsed = mainRequestStartedAt ? Date.now() - mainRequestStartedAt : MAIN_REQUEST_WATCHDOG_MS + 1;
+    if (elapsed > MAIN_REQUEST_WATCHDOG_MS) {
+      console.warn("[trackman] main request queue watchdog reset after", MAIN_REQUEST_WATCHDOG_MS, "ms");
+      mainRequestProcessing = false;
+      mainRequestStartedAt = 0;
+    } else {
+      return;
+    }
+  }
+  if (mainRequestQueue.length === 0 && mainFastRequestQueue.length === 0) return;
+  mainRequestProcessing = true;
+  mainRequestStartedAt = Date.now();
+  var item = dequeueNextMainRequest();
+  if (!item) {
+    mainRequestProcessing = false;
+    mainRequestStartedAt = 0;
+    return;
+  }
+  currentMainRequestId = item.payload.requestId;
+  setTimeout(function() {
+    handleRequest(item.payload).then(function(response) {
+      postRequestResponse(item, response);
+    }).catch(function(error) {
+      postRequestResponse(item, {
+        type: item.payload.type,
+        requestId: item.payload.requestId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }).finally(function() {
+      mainRequestProcessing = false;
+      mainRequestStartedAt = 0;
+      currentMainRequestId = null;
+      if (mainRequestQueue.length > 0 || mainFastRequestQueue.length > 0) setTimeout(processMainRequestQueue, 0);
+    });
+  }, 0);
+}
+
+setInterval(processMainRequestQueue, MAIN_REQUEST_INTERVAL_MS);
+
 figma.showUI(__html__, { width: 320, height: 230 });
 sendStatus();
 
@@ -2377,17 +3289,31 @@ figma.ui.onmessage = function(message) {
     return;
   }
 
-  if (message.type === "server-request") {
-    handleRequest(message.payload).then(function(response) {
-      try {
-        figma.ui.postMessage(response);
-      } catch (err) {
-        figma.ui.postMessage({
-          type: response.type,
-          requestId: response.requestId,
-          error: err instanceof Error ? err.message : String(err),
-        });
+  if (message.type === "server-cancel") {
+    if (message.requestId) abandonMainRequest(message.requestId);
+    return;
+  }
+
+    if (message.type === "server-request") {
+    var item = { payload: message.payload, channel: message.channel };
+    if (needsMainTimerDefer(message.payload)) {
+      if (isFastMainRequest(message.payload)) {
+        mainFastRequestQueue.unshift(item);
+      } else {
+        mainRequestQueue.push(item);
       }
-    });
+      processMainRequestQueue();
+    } else {
+      handleRequest(item.payload).then(function(response) {
+        postRequestResponse(item, response);
+      }).catch(function(error) {
+        postRequestResponse(item, {
+          type: item.payload.type,
+          requestId: item.payload.requestId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    return;
   }
 };

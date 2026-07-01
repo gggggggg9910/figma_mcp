@@ -80,6 +80,16 @@
     ws.onmessage = (event) => {
       try {
         const payload = JSON.parse(event.data);
+        if (payload.type === "cancel_request" && payload.requestId) {
+          activeRequests.delete(payload.requestId);
+          activeRequests = activeRequests;
+          requestChannels.delete(payload.requestId);
+          parent.postMessage(
+            { pluginMessage: { type: "server-cancel", requestId: payload.requestId } },
+            "*"
+          );
+          return;
+        }
         if (payload.requestId) {
           requestChannels.set(payload.requestId, channel);
           activeRequests.add(payload.requestId);

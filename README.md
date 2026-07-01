@@ -12,6 +12,8 @@
 
 基于上游 [vkhanhqui/figma-mcp-go](https://github.com/vkhanhqui/figma-mcp-go) 扩展，增加了 TrackMan 导出桥接与本机 plain ES5 插件构建链。
 
+**维护插件 / TrackMan 导出前请先读 [AGENTS.md](AGENTS.md)**（异步挂死、发布路径、验收命令）。
+
 ## 仓库结构
 
 ```text
@@ -75,20 +77,27 @@ cd E:\gameProject\Figma\Figma_MCP_Go
 2. 选择 `plugin/manifest.json`
 3. 运行插件 **Figma MCP Go**，确认连接 `127.0.0.1:1994`
 
-**方式 B — 复制到本机插件目录**
+**方式 B — 复制到本机插件目录（默认装两处）**
 
 ```powershell
 .\scripts\Install-Plugin.ps1
-# 可选：指定已安装的 Figma 插件目录
-.\scripts\Install-Plugin.ps1 -FigmaPluginDir "D:\Program Files\Figma\plugin"
 ```
 
-可选：构建时同步部署到固定目录：
+默认同步到：
+
+- `%LOCALAPPDATA%\Figma\Plugins\Figma MCP Go`
+- `D:\Program Files\Figma\plugin`
+
+自定义目标：
 
 ```powershell
-$env:FIGMA_PLUGIN_DEPLOY_PATH = "D:\Program Files\Figma\plugin\dist\code.js"
-.\scripts\Build-Plugin.ps1
+.\scripts\Install-Plugin.ps1 -FigmaPluginDirs @(
+    "$env:LOCALAPPDATA\Figma\Plugins\Figma MCP Go",
+    "D:\Program Files\Figma\plugin"
+)
 ```
+
+改完 `code.trackman.plain.js` 后执行上述命令，再在 Figma 中 `Ctrl+Alt+P` 重载插件。
 
 ### 3. 启动 Helper
 

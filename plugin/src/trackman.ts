@@ -55,14 +55,21 @@ const findDescendantByName = (root: BaseNode & ChildrenMixin, name: string): Sce
   return null;
 };
 
-const findNodeByPath = (path: string): SceneNode | null => {
+const findPageByName = (pageName: string): PageNode | null => {
+  const page = figma.root.children.find(
+    (child) => child.type === "PAGE" && child.name === pageName,
+  );
+  return page && page.type === "PAGE" ? page : null;
+};
+
+const findNodeByPath = async (path: string): Promise<SceneNode | null> => {
   const segments = path.split("/").filter((segment) => segment.length > 0);
   if (segments.length === 0) return null;
 
-  const page = figma.root.children.find(
-    (child) => child.type === "PAGE" && child.name === segments[0],
-  ) as PageNode | undefined;
+  const page = findPageByName(segments[0]);
   if (!page) return null;
+
+  await page.loadAsync();
 
   let current: BaseNode & ChildrenMixin = page;
   for (let index = 1; index < segments.length; index += 1) {
@@ -80,12 +87,12 @@ const findNodeByPath = (path: string): SceneNode | null => {
   return isExportableNode(current) ? (current as SceneNode) : null;
 };
 
-const findNodesByPaths = (paths: string[]): SceneNode[] => {
+const findNodesByPaths = async (paths: string[]): Promise<SceneNode[]> => {
   const nodes: SceneNode[] = [];
   const seen = new Set<string>();
 
   for (const path of paths) {
-    const node = findNodeByPath(path);
+    const node = await findNodeByPath(path);
     if (!node || seen.has(node.id)) continue;
     seen.add(node.id);
     nodes.push(node);
@@ -114,22 +121,34 @@ const getVisibleImageFill = (node: SceneNode): ImagePaint | null => {
   return null;
 };
 
+const hasRasterizePngSuffix = (name: string | undefined): boolean =>
+  !!name && (name.endsWith("_png9") || name.endsWith("_png"));
+
+const isButtonBackgroundLayerName = (name: string | undefined): boolean =>
+  name === "bg_png" || name === "bg";
+
+const shouldRasterizeAsPng = (node: SceneNode): boolean => hasRasterizePngSuffix(node.name);
+
 const exportTrackmanNodeAsset = async (node: SceneNode, format: "PNG" | "SVG", scale: number): Promise<{ bytes: Uint8Array; method: string }> => {
   if (format === "SVG") {
     const bytes = await withExportTimeout(node.exportAsync({ format: "SVG" }), `svg:${node.id}`);
     return { bytes, method: "svg" };
   }
 
-  const imageFill = getVisibleImageFill(node);
-  if (imageFill?.imageHash) {
-    try {
-      const bytes = await withExportTimeout(
-        figma.getImageByHashAsync(imageFill.imageHash),
-        `imageHash:${node.id}`,
-      );
-      return { bytes, method: "imageHash" };
-    } catch (error) {
-      console.warn("[trackman] imageHash export failed, falling back", node.id, error);
+  if (!shouldRasterizeAsPng(node)) {
+    const imageFill = getVisibleImageFill(node);
+    if (imageFill?.imageHash) {
+      try {
+        const bytes = await withExportTimeout(
+          figma.getImageByHashAsync(imageFill.imageHash),
+          `imageHash:${node.id}`,
+        );
+        if (bytes.length >= 32) {
+          return { bytes, method: "imageHash" };
+        }
+      } catch (error) {
+        console.warn("[trackman] imageHash export failed, falling back", node.id, error);
+      }
     }
   }
 
@@ -137,6 +156,22 @@ const exportTrackmanNodeAsset = async (node: SceneNode, format: "PNG" | "SVG", s
     format: "PNG",
     constraint: { type: "SCALE", value: scale > 0 ? scale : 1 },
   };
+
+  if (shouldRasterizeAsPng(node) || node.type === "GROUP" || node.type === "BOOLEAN_OPERATION" || node.type === "VECTOR") {
+    if (isButtonBackgroundLayerName(node.name)) {
+      try {
+        const bytes = await withExportTimeout(node.exportAsync(settings), `direct:${node.id}`);
+        return { bytes, method: "direct" };
+      } catch (error) {
+        console.warn("[trackman] direct bg_png export failed, trying clone frame", node.id, error);
+        const bytes = await withExportTimeout(exportNodeBytes(node, settings), `clone:${node.id}`);
+        return { bytes, method: "clone" };
+      }
+    }
+
+    const bytes = await withExportTimeout(exportNodeBytes(node, settings), `clone:${node.id}`);
+    return { bytes, method: "clone" };
+  }
 
   try {
     const bytes = await withExportTimeout(node.exportAsync(settings), `direct:${node.id}`);
@@ -214,6 +249,7 @@ const buildFilePayload = async (nodes: any[]) => {
 
   const documentChildren: any[] = [];
   for (const { page, nodes: pageNodes } of pageGroups.values()) {
+    await page.loadAsync();
     const children: any[] = [];
     for (const node of pageNodes) {
       try {
@@ -257,6 +293,19 @@ const buildFilePayload = async (nodes: any[]) => {
   };
 };
 
+const navigateToPage = async (pageName: string) => {
+  const page = findPageByName(pageName);
+  if (!page) throw new Error("Page not found: " + pageName);
+  await page.loadAsync();
+  const previousPageName = figma.currentPage.name;
+  await figma.setCurrentPageAsync(page);
+  return {
+    pageId: page.id,
+    pageName: page.name,
+    previousPageName,
+  };
+};
+
 const exportFile = async (request: any) => {
   const requestedIds: string[] = request.nodeIds && request.nodeIds.length
     ? request.nodeIds
@@ -267,8 +316,19 @@ const exportFile = async (request: any) => {
     ? request.params.paths.filter((path: string) => path)
     : [];
 
+  if (requestedPaths.length > 0) {
+    const pageNames = new Set<string>();
+    for (const path of requestedPaths) {
+      const pageName = path.split("/").filter((segment) => segment.length > 0)[0];
+      if (pageName) pageNames.add(pageName);
+    }
+    for (const pageName of pageNames) {
+      await navigateToPage(pageName);
+    }
+  }
+
   const nodes = requestedPaths.length > 0
-    ? findNodesByPaths(requestedPaths)
+    ? await findNodesByPaths(requestedPaths)
     : requestedIds.length > 0
       ? await getNodesByIds(requestedIds)
       : getDefaultExportNodes();
@@ -378,6 +438,14 @@ export const handleTrackManRequest = async (request: any) => {
           selectionCount: figma.currentPage.selection.length,
         },
       };
+    case "trackman_navigate_to_page": {
+      const pageName = request.params && request.params.pageName
+        ? String(request.params.pageName)
+        : "";
+      if (!pageName) throw new Error("pageName is required");
+      const data = await navigateToPage(pageName);
+      return { type: request.type, requestId: request.requestId, data };
+    }
     default:
       return null;
   }

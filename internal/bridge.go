@@ -18,6 +18,8 @@ import (
 
 var bridgeLogger = log.New(os.Stderr, "[bridge] ", 0)
 
+const pluginRequestTimeout = 300 * time.Second
+
 // pendingEntry holds the response channel and inactivity timer for an in-flight request.
 type pendingEntry struct {
 	ch    chan BridgeResponse
@@ -120,7 +122,7 @@ func (b *Bridge) readLoop(conn *websocket.Conn) {
 			if ok {
 				// Stop before Reset to avoid the AfterFunc firing during Reset.
 				entry.timer.Stop()
-				entry.timer.Reset(120 * time.Second)
+				entry.timer.Reset(pluginRequestTimeout)
 				bridgeLogger.Printf("progress %s: %d%% %s", resp.RequestID, resp.Progress, resp.Message)
 			} else {
 				bridgeLogger.Printf("progress %s: %d%% %s (no pending entry — already resolved or timed out)", resp.RequestID, resp.Progress, resp.Message)
@@ -178,7 +180,7 @@ func (b *Bridge) Send(ctx context.Context, requestType string, nodeIDs []string,
 
 	// Register before sending to avoid a race where the response
 	// arrives before we store the channel.
-	timeout := 120 * time.Second
+	timeout := pluginRequestTimeout
 	entry.timer = time.AfterFunc(timeout, func() {
 		bridgeLogger.Printf("→ %s %s timed out after %s", requestID, requestType, timeout)
 		b.mu.Lock()
@@ -219,9 +221,23 @@ func (b *Bridge) Send(ctx context.Context, requestType string, nodeIDs []string,
 		b.mu.Lock()
 		delete(b.pending, requestID)
 		b.mu.Unlock()
+		b.sendCancel(conn, requestID)
 		bridgeLogger.Printf("→ %s %s context cancelled: %v", requestID, requestType, ctx.Err())
 		return BridgeResponse{}, ctx.Err()
 	}
+}
+
+func (b *Bridge) sendCancel(conn *websocket.Conn, requestID string) {
+	if conn == nil || requestID == "" {
+		return
+	}
+	cancel := map[string]string{
+		"type":      "cancel_request",
+		"requestId": requestID,
+	}
+	b.wmu.Lock()
+	_ = wsjson.Write(context.Background(), conn, cancel)
+	b.wmu.Unlock()
 }
 
 // Close shuts down the bridge, rejecting all pending requests.

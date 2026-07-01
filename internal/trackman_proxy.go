@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -37,6 +38,7 @@ type TrackManProxy struct {
 	mu               sync.RWMutex
 	exportMu         sync.Mutex
 	fileCache        map[string]interface{}
+	pathFileCaches   map[string]map[string]interface{}
 	imageRefToNodeID map[string]string
 	assets           map[string]cachedTrackmanAsset
 	pendingAssets    map[string]pendingTrackmanAsset
@@ -56,6 +58,7 @@ func (p *TrackManProxy) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/health", p.handleHealth)
 	mux.HandleFunc("/debug/export-probe", p.handleExportProbe)
 	mux.HandleFunc("/assets/", p.handleAsset)
+	mux.HandleFunc("/v1/navigate", p.handleNavigate)
 	mux.HandleFunc("/v1/files/", p.handleFiles)
 	mux.HandleFunc("/v1/images/", p.handleImages)
 }
@@ -235,10 +238,8 @@ func (p *TrackManProxy) handleImages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Warm up exports in the background so this endpoint returns immediately.
-	go func(nodeIDs []string, assetFormat string) {
-		_ = p.batchExportAssets(context.Background(), nodeIDs, assetFormat)
-	}(append([]string(nil), ids...), format)
+	// Do not batch-export in a background goroutine: it holds exportMu and blocks
+	// concurrent GET /assets/{id}.png (ensureAssetExported) until the whole batch finishes.
 
 	images := map[string]string{}
 	for i, nodeID := range ids {
@@ -258,6 +259,7 @@ func (p *TrackManProxy) handleAsset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad asset id", http.StatusBadRequest)
 		return
 	}
+	assetID = canonicalAssetID(assetID)
 
 	p.mu.RLock()
 	asset, ok := p.assets[assetID]
@@ -291,7 +293,100 @@ func (p *TrackManProxy) handleAsset(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (p *TrackManProxy) handleNavigate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	pageName := strings.TrimSpace(r.URL.Query().Get("pageName"))
+	if pageName == "" && r.Method == http.MethodPost {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"status": 400, "err": "failed to read body"})
+			return
+		}
+		var payload map[string]interface{}
+		if err := json.Unmarshal(body, &payload); err == nil {
+			if raw, ok := payload["pageName"].(string); ok {
+				pageName = strings.TrimSpace(raw)
+			}
+		}
+	}
+	if pageName == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"status": 400, "err": "pageName is required"})
+		return
+	}
+
+	data, err := p.navigateToPage(r.Context(), pageName)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func (p *TrackManProxy) navigateToPage(ctx context.Context, pageName string) (map[string]interface{}, error) {
+	resp, err := p.bridge.Send(ctx, "trackman_navigate_to_page", nil, map[string]interface{}{
+		"pageName": pageName,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error != "" {
+		if strings.Contains(resp.Error, "Unknown request type") {
+			trackmanLogger.Printf("navigate to %s skipped — reload TrackMan plugin in Figma (Ctrl+Alt+P)", pageName)
+			return map[string]interface{}{
+				"skipped":  true,
+				"pageName": pageName,
+			}, nil
+		}
+		return nil, errors.New(resp.Error)
+	}
+	return asMap(resp.Data)
+}
+
+func (p *TrackManProxy) ensurePagesForPaths(ctx context.Context, paths []string) error {
+	for _, pageName := range pageNamesFromPaths(paths) {
+		if _, err := p.navigateToPage(ctx, pageName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func pageNamesFromPaths(paths []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		segments := strings.Split(path, "/")
+		if len(segments) == 0 {
+			continue
+		}
+		pageName := strings.TrimSpace(segments[0])
+		if pageName == "" || seen[pageName] {
+			continue
+		}
+		seen[pageName] = true
+		out = append(out, pageName)
+	}
+	return out
+}
+
 func (p *TrackManProxy) getFileData(ctx context.Context, ids []string, paths []string) (map[string]interface{}, error) {
+	pathCacheKey := ""
+	if len(ids) == 0 && len(paths) > 0 {
+		pathCacheKey = strings.Join(paths, "|")
+		p.mu.RLock()
+		if p.pathFileCaches != nil {
+			if cached, ok := p.pathFileCaches[pathCacheKey]; ok {
+				defer p.mu.RUnlock()
+				return cached, nil
+			}
+		}
+		p.mu.RUnlock()
+	}
+
 	useCache := len(ids) == 0 && len(paths) == 0
 	if useCache {
 		p.mu.RLock()
@@ -321,6 +416,14 @@ func (p *TrackManProxy) getFileData(ctx context.Context, ids []string, paths []s
 	if useCache {
 		p.mu.Lock()
 		p.fileCache = data
+		p.mu.Unlock()
+	}
+	if pathCacheKey != "" {
+		p.mu.Lock()
+		if p.pathFileCaches == nil {
+			p.pathFileCaches = make(map[string]map[string]interface{})
+		}
+		p.pathFileCaches[pathCacheKey] = data
 		p.mu.Unlock()
 	}
 
@@ -465,14 +568,14 @@ func (p *TrackManProxy) batchExportAssets(ctx context.Context, nodeIDs []string,
 		return nil
 	}
 
-	const batchSize = 10
+	const batchSize = 1
 	for start := 0; start < len(missing); start += batchSize {
 		end := start + batchSize
 		if end > len(missing) {
 			end = len(missing)
 		}
 		chunk := missing[start:end]
-		chunkCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		chunkCtx, cancel := context.WithTimeout(ctx, 300*time.Second)
 		resp, err := p.bridge.Send(chunkCtx, "trackman_export_nodes", chunk, map[string]interface{}{
 			"ids":    chunk,
 			"format": format,
@@ -595,6 +698,19 @@ func asMap(value interface{}) (map[string]interface{}, error) {
 func sanitizeAssetID(value string) string {
 	replacer := strings.NewReplacer(":", "-", ";", "-", "/", "-", "\\", "-", " ", "-")
 	return replacer.Replace(value)
+}
+
+func canonicalAssetID(assetID string) string {
+	base := assetID
+	ext := "png"
+	if dot := strings.LastIndex(base, "."); dot >= 0 {
+		ext = strings.ToLower(base[dot+1:])
+		base = base[:dot]
+	}
+	if ext != "svg" {
+		ext = "png"
+	}
+	return fmt.Sprintf("%s.%s", sanitizeAssetID(base), ext)
 }
 
 func nodeIDFromAssetID(assetID string) string {

@@ -30,6 +30,44 @@ const handleRequest = async (request: any) => {
   }
 };
 
+type QueuedRequest = { payload: any; channel?: string };
+const mainRequestQueue: QueuedRequest[] = [];
+let mainRequestProcessing = false;
+
+const postRequestResponse = (item: QueuedRequest, response: any) => {
+  const outbound = { ...response, channel: item.channel };
+  try {
+    figma.ui.postMessage(outbound);
+  } catch (err) {
+    figma.ui.postMessage({
+      type: response.type,
+      requestId: response.requestId,
+      channel: item.channel,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+};
+
+const processMainRequestQueue = () => {
+  if (mainRequestProcessing || mainRequestQueue.length === 0) return;
+  mainRequestProcessing = true;
+  const item = mainRequestQueue.shift()!;
+  handleRequest(item.payload)
+    .then((response) => postRequestResponse(item, response))
+    .catch((error) =>
+      postRequestResponse(item, {
+        type: item.payload.type,
+        requestId: item.payload.requestId,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    )
+    .finally(() => {
+      mainRequestProcessing = false;
+    });
+};
+
+setInterval(processMainRequestQueue, 100);
+
 figma.showUI(__html__, { width: 320, height: 230 });
 sendStatus();
 
@@ -63,20 +101,7 @@ figma.ui.onmessage = async (message) => {
     return;
   }
   if (message.type === "server-request") {
-    const response = await handleRequest(message.payload);
-    const responseWithChannel = {
-      ...response,
-      channel: message.channel,
-    };
-    try {
-      figma.ui.postMessage(responseWithChannel);
-    } catch (err) {
-      figma.ui.postMessage({
-        type: response.type,
-        requestId: response.requestId,
-        channel: message.channel,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    mainRequestQueue.push({ payload: message.payload, channel: message.channel });
+    return;
   }
 };
